@@ -873,10 +873,11 @@ STUDIO_CSS = """
   --us-text-primary: #F4F6FA;
   --us-text-secondary: #8E9097;
   --us-text-muted: #5D5F66;
-  --us-accent: #108EF0;
-  --us-accent-hover: #0E52EC;
-  --us-accent-deep: #0A3EB7;
-  --us-ice-highlight: #E4EED2;
+  --us-accent: #06B6D4;
+  --us-accent-hover: #0891B2;
+  --us-accent-deep: #0E7490;
+  --us-ice-highlight: #CCFBF1;
+  --us-pink-rim: #F44E8D;
   --us-ok: #10b981;
   --us-warn: #f59e0b;
   --us-sp-1: 4px;
@@ -890,7 +891,7 @@ STUDIO_CSS = """
 }
 
 body, .gradio-container {
-  background: radial-gradient(ellipse 80% 38% at 15% -6%, rgba(16, 142, 240, 0.10), rgba(10, 62, 183, 0.04) 42%, var(--us-bg-canvas) 75%) !important;
+  background: radial-gradient(ellipse 80% 38% at 15% -6%, rgba(20, 230, 214, 0.09), rgba(6, 182, 212, 0.03) 42%, var(--us-bg-canvas) 75%) !important;
   background-color: var(--us-bg-canvas) !important;
   color: var(--us-text-primary) !important;
   font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif !important;
@@ -929,7 +930,7 @@ gradio-app {
   flex-wrap: wrap;
   padding: 13px 18px;
   background:
-    radial-gradient(ellipse 52% 145% at 6% 0%, rgba(16, 142, 240, 0.24), rgba(10, 62, 183, 0.09) 46%, transparent 74%),
+    radial-gradient(ellipse 52% 145% at 6% 0%, rgba(20, 230, 214, 0.20), rgba(6, 182, 212, 0.08) 46%, transparent 74%),
     radial-gradient(ellipse 38% 120% at 92% 105%, rgba(244, 78, 141, 0.16), rgba(244, 78, 141, 0.04) 48%, transparent 74%),
     linear-gradient(135deg, #161822 0%, #111218 55%, #0a0b10 100%);
   border: 1px solid var(--us-border-strong);
@@ -959,8 +960,8 @@ gradio-app {
   width: 36px;
   height: 36px;
   border-radius: 10px;
-  background: linear-gradient(135deg, #108EF0 0%, #0E52EC 58%, #F44E8D 100%);
-  border: 1px solid rgba(228, 238, 210, 0.32);
+  background: linear-gradient(135deg, #14E6D6 0%, #0891B2 52%, #F44E8D 100%);
+  border: 1px solid rgba(204, 251, 241, 0.34);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -968,7 +969,7 @@ gradio-app {
   font-size: 15px;
   color: #F4F6FA;
   letter-spacing: -0.5px;
-  box-shadow: 0 2px 14px rgba(16, 142, 240, 0.35), 0 0 12px rgba(244, 78, 141, 0.22), inset 0 1px 0 rgba(228, 238, 210, 0.35);
+  box-shadow: 0 2px 14px rgba(20, 230, 214, 0.30), 0 0 12px rgba(244, 78, 141, 0.24), inset 0 1px 0 rgba(204, 251, 241, 0.38);
 }
 .us-brand-title {
   font-size: 18px;
@@ -982,8 +983,8 @@ gradio-app {
   margin-left: 8px;
   padding: 2px 8px;
   border-radius: 999px;
-  background: rgba(16, 142, 240, 0.14);
-  border: 1px solid rgba(16, 142, 240, 0.42);
+  background: rgba(6, 182, 212, 0.14);
+  border: 1px solid rgba(20, 230, 214, 0.42);
   color: var(--us-ice-highlight);
   font-size: 11px;
   font-weight: 600;
@@ -1120,17 +1121,17 @@ gradio-app {
 
 /* Button Hierarchy (Primary / Secondary / Ghost) */
 button.primary {
-  background: linear-gradient(180deg, #108EF0 0%, #0E52EC 100%) !important;
-  border: 1px solid rgba(228, 238, 210, 0.32) !important;
+  background: linear-gradient(180deg, #06B6D4 0%, #0891B2 100%) !important;
+  border: 1px solid rgba(204, 251, 241, 0.34) !important;
   color: #ffffff !important;
   font-weight: 600 !important;
   border-radius: var(--us-radius-md) !important;
   min-height: 42px !important;
-  box-shadow: 0 2px 12px rgba(14, 82, 236, 0.32), inset 0 1px 0 rgba(228, 238, 210, 0.25) !important;
+  box-shadow: 0 2px 12px rgba(6, 182, 212, 0.30), inset 0 1px 0 rgba(204, 251, 241, 0.28) !important;
 }
 button.primary:hover {
-  background: linear-gradient(180deg, #0E52EC 0%, #0A3EB7 100%) !important;
-  box-shadow: 0 4px 16px rgba(16, 142, 240, 0.42) !important;
+  background: linear-gradient(180deg, #0891B2 0%, #0E7490 100%) !important;
+  box-shadow: 0 4px 16px rgba(20, 230, 214, 0.38) !important;
 }
 button.secondary {
   background: var(--us-bg-elevated) !important;
@@ -1190,7 +1191,7 @@ button.secondary:hover {
 .tab-nav button.selected {
   color: #ffffff !important;
   border-bottom: 2px solid var(--us-accent) !important;
-  background: rgba(16, 142, 240, 0.12) !important;
+  background: rgba(6, 182, 212, 0.13) !important;
 }
 .us-sublabel {
   font-size: 11px;
@@ -1214,7 +1215,7 @@ def _build_studio_theme():
     """Return a dark-first Gradio theme compatible with Gradio 4.44 through 5.x."""
     try:
         return gr.themes.Base(
-            primary_hue=gr.themes.colors.blue,
+            primary_hue=gr.themes.colors.cyan,
             neutral_hue=gr.themes.colors.slate,
             radius_size=gr.themes.sizes.radius_md,
             spacing_size=gr.themes.sizes.spacing_sm,
@@ -1376,9 +1377,10 @@ def build_ui() -> gr.Blocks:
     default_fmin = float(st.get("fmin_hz", 65.0))
     default_fmax = float(st.get("fmax_hz", 1400.0))
 
-    default_ref_dir = (Path.cwd() / "ReferenceUSTs").resolve()
-    default_ref_dir.mkdir(parents=True, exist_ok=True)
+    default_ref_dir = (Path.cwd() / "PitchStyleData").resolve()
     saved_folder = (st.get("last_ust_folder") or "").strip()
+    if saved_folder and Path(saved_folder).name.lower() == "referenceusts":
+        saved_folder = ""
     default_folder = saved_folder if (saved_folder and Path(saved_folder).exists()) else str(default_ref_dir)
 
     gestalt_models = _list_gestalt_models()
@@ -1703,12 +1705,12 @@ def build_ui() -> gr.Blocks:
                         aud4 = gr.Audio(label="Variant 4", type="filepath", visible=False)
                     t3_paths = gr.Textbox(label="Generated Files", lines=3, interactive=False)
 
-                with gr.Accordion("Optional: Gestalt Pitch Trainer", open=False, elem_classes=["us-accordion"]):
+                with gr.Accordion("Optional: Personal Pitch Style Trainer (Local)", open=False, elem_classes=["us-accordion"]):
                     with gr.Row():
-                        ust_folder_in = gr.Textbox(label="Reference .ust / .ustx / .svp Folder", value=default_folder, scale=3)
+                        ust_folder_in = gr.Textbox(label="Local Singing Dataset Folder (Audio + MIDI / MusicXML / Own Projects)", value=default_folder, scale=3)
                         t2_browse_btn = gr.Button("Browse...", variant="secondary", scale=1)
                     with gr.Row():
-                        model_name_in = gr.Textbox(label="Model Name", value="MyGestalt_v1")
+                        model_name_in = gr.Textbox(label="Model Name", value="MyPitchStyle_v1")
                         epochs_sl = gr.Slider(20, 200, value=80, step=10, label="Epochs")
                         min_rms_sl = gr.Slider(2, 25, value=8, step=1, label="Min Expressiveness (cents RMS)")
                     with gr.Row():
@@ -1719,7 +1721,7 @@ def build_ui() -> gr.Blocks:
         # --- Wire Callbacks ---
         def _on_song_drop(song_fp: Optional[str]):
             q = clean_song_title_for_search(song_fp)
-            return q
+            return q, gr.update(value="Open Folder", elem_classes=["us-btn-ghost"])
 
         def _do_lrc_search(q: str):
             msg, matches = search_lrclib_matches(q)
@@ -1731,7 +1733,7 @@ def build_ui() -> gr.Blocks:
         def _do_lrc_pick(choice: Optional[str], matches: dict):
             if choice and choice in matches:
                 return matches[choice], f"Loaded lyrics: {choice}"
-            return "", "Ready — paste lyrics or search again."
+            return gr.update(), gr.update()
 
         def _do_lrc_clear():
             return {}, gr.update(choices=[], value=None), "", "Cleared lyrics."
@@ -1764,23 +1766,23 @@ def build_ui() -> gr.Blocks:
                 return v_str, o_str, f"Found vocal ({Path(v_str).name})."
             return v_str, o_str, "No rendered vocal .wav found yet in project folder."
 
-        song_in.change(_on_song_drop, inputs=[song_in], outputs=[lrc_query])
+        song_in.change(_on_song_drop, inputs=[song_in], outputs=[lrc_query, t1_open_btn])
         lrc_btn.click(_do_lrc_search, inputs=[lrc_query], outputs=[lrc_matches_state, lrc_picker, lyrics_box, t1_status])
         lrc_picker.change(_do_lrc_pick, inputs=[lrc_picker, lrc_matches_state], outputs=[lyrics_box, t1_status])
         lrc_clear_btn.click(_do_lrc_clear, inputs=[], outputs=[lrc_matches_state, lrc_picker, lyrics_box, t1_status])
         voice_preset_dd.change(_apply_voice_preset, inputs=[voice_preset_dd], outputs=[fmin_sl, fmax_sl])
         def _update_open_folder_btn(status_txt: str, ustx_path: str):
             p = (ustx_path or "").strip().strip('"')
-            s_low = (status_txt or "").lower()
-            is_done = bool(p and Path(p).exists()) and any(
-                kw in s_low for kw in ("done", "complete", "ready", "rendered", "created", "finished", "auto-mix")
+            s_low = (status_txt or "").strip().lower()
+            is_err = s_low.startswith(("error", "pipeline error", "failed", "no ", "could not", "auto-mix error"))
+            is_done = (not is_err) and bool(p and Path(p).exists()) and any(
+                kw in s_low for kw in ("done!", "rendered", "complete", "finished")
             )
             if is_done:
                 return gr.update(value="Open Folder ✓", elem_classes=["us-btn-ready"])
             return gr.update(value="Open Folder", elem_classes=["us-btn-ghost"])
 
         t1_report.change(_render_kpi_strip, inputs=[t1_report], outputs=[t1_kpi_html])
-        t1_status.change(_update_open_folder_btn, inputs=[t1_status, active_ustx_state], outputs=[t1_open_btn])
 
         out_browse_btn.click(
             lambda d: _browse_folder_dialog(d, "Select Output Folder", "output_dir"),
@@ -1842,6 +1844,10 @@ def build_ui() -> gr.Blocks:
                 am_off_path,
                 am_vocal_path,
             ],
+        ).then(
+            _update_open_folder_btn,
+            inputs=[t1_status, active_ustx_state],
+            outputs=[t1_open_btn],
         )
         t1_render_ds_btn.click(
             _ui_render_diffsinger_now,
@@ -1855,6 +1861,10 @@ def build_ui() -> gr.Blocks:
                 t1_qa_diff,
                 am_vocal_path,
             ],
+        ).then(
+            _update_open_folder_btn,
+            inputs=[t1_status, active_ustx_state],
+            outputs=[t1_open_btn],
         )
         t1_open_btn.click(_open_in_explorer, inputs=[active_ustx_state], outputs=[t1_status])
 
@@ -1879,7 +1889,7 @@ def build_ui() -> gr.Blocks:
             outputs=[t3_status, aud1, aud2, aud3, aud4, t3_paths, recent_dd],
         )
         t2_browse_btn.click(
-            lambda d: _browse_folder_dialog(d, "Select Reference UST / USTX Folder", "last_ust_folder"),
+            lambda d: _browse_folder_dialog(d, "Select Local Singing Dataset Folder", "last_ust_folder"),
             inputs=[ust_folder_in],
             outputs=[ust_folder_in, t2_log],
         )

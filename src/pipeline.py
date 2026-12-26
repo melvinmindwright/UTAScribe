@@ -91,36 +91,40 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
         except Exception as exc:
             print(f"[Stage 2B] OpenVPI GAME fallback ({exc}); using classic F0 heuristic slicer.")
 
-    # Stage 2C: Multi-Parameter Human Expression Extraction (WORLD D4C + Spectral Tilt / CPP)
-    expr_track = extract_expression_track(stems.lead_dry_wav, pitch_track, cfg)
+    # Stage 2C (CPU WORLD D4C) + Stage 3 (GPU Forced Alignment) run concurrently
+    from concurrent.futures import ThreadPoolExecutor
 
-    # Stage 3: GPU Forced Alignment + Acoustic P-Center Vowel-Onset Snap + Anti-Drift Cross-Ref
-    align_wav = stems.lead_align_wav if (stems.lead_align_wav and stems.lead_align_wav.exists()) else stems.lead_dry_wav
-    lyric_aligner_used = "mms_wav2vec2"
-    lyric_aligner_fallback_reason = None
-    rough_words = run_mms_forced_alignment(align_wav, words, cfg, raw_notes=raw_notes, pitch_track=pitch_track)
-    aligned_words = rough_words
-    if getattr(cfg, "lyric_aligner", "hubertfa") == "hubertfa" and rough_words:
-        try:
-            from .stage3_hubertfa import run_hubertfa_lyric_alignment
+    with ThreadPoolExecutor(max_workers=1) as _expr_pool:
+        _expr_future = _expr_pool.submit(extract_expression_track, stems.lead_dry_wav, pitch_track, cfg)
 
-            # v3.8.1: Feed clean dry vocal (lead_dry.wav) to HubertFA rather than the 18%-reverb
-            # lead_align.wav stem so its power-curve edge detector gets crisp vowel/consonant edges.
-            aligned_words = run_hubertfa_lyric_alignment(stems.lead_dry_wav, words, rough_words, cfg)
-            lyric_aligner_used = "hubertfa_en_v2"
-        except Exception as exc:
-            lyric_aligner_fallback_reason = str(exc)
-            print(f"[Stage 3 - HubertFA] Fallback to MMS_FA ({exc})")
-            aligned_words = rough_words
-    pcenter_shifted = 0
-    # v3.8.1: Skip MMS_FA's P-center onset shift when HubertFA already aligned exact phonemes
-    if cfg.enable_pcenter_snap and aligned_words and lyric_aligner_used != "hubertfa_en_v2":
-        aligned_words, pcenter_shifted = refine_pcenter_word_onsets(
-            aligned_words, stems.lead_dry_wav, pitch_track, cfg
+        # Stage 3: GPU Forced Alignment + Acoustic P-Center Vowel-Onset Snap + Anti-Drift Cross-Ref
+        align_wav = stems.lead_align_wav if (stems.lead_align_wav and stems.lead_align_wav.exists()) else stems.lead_dry_wav
+        lyric_aligner_used = "mms_wav2vec2"
+        lyric_aligner_fallback_reason = None
+        rough_words = run_mms_forced_alignment(align_wav, words, cfg, raw_notes=raw_notes, pitch_track=pitch_track)
+        aligned_words = rough_words
+        if getattr(cfg, "lyric_aligner", "hubertfa") == "hubertfa" and rough_words:
+            try:
+                from .stage3_hubertfa import run_hubertfa_lyric_alignment
+
+                # v3.8.1: Feed clean dry vocal (lead_dry.wav) to HubertFA rather than the 18%-reverb
+                # lead_align.wav stem so its power-curve edge detector gets crisp vowel/consonant edges.
+                aligned_words = run_hubertfa_lyric_alignment(stems.lead_dry_wav, words, rough_words, cfg)
+                lyric_aligner_used = "hubertfa_en_v2"
+            except Exception as exc:
+                lyric_aligner_fallback_reason = str(exc)
+                print(f"[Stage 3 - HubertFA] Fallback to MMS_FA ({exc})")
+                aligned_words = rough_words
+        pcenter_shifted = 0
+        # v3.8.1: Skip MMS_FA's P-center onset shift when HubertFA already aligned exact phonemes
+        if cfg.enable_pcenter_snap and aligned_words and lyric_aligner_used != "hubertfa_en_v2":
+            aligned_words, pcenter_shifted = refine_pcenter_word_onsets(
+                aligned_words, stems.lead_dry_wav, pitch_track, cfg
+            )
+        aligned_notes, flags = cross_reference_lyrics_and_notes(
+            raw_notes, aligned_words, time_axis, cfg, pitch_track=pitch_track
         )
-    aligned_notes, flags = cross_reference_lyrics_and_notes(
-        raw_notes, aligned_words, time_axis, cfg, pitch_track=pitch_track
-    )
+        expr_track = _expr_future.result()
 
     # Stage 4: Smooth Pitch + 4-Lane Human Expression Envelopes + .ustx / .svp Export
     print("[Stage 4] Building pitd + 4-lane human expression curves and writing project file(s)...")

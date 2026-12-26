@@ -206,15 +206,21 @@ def build_tempo_map_from_beats(
     return tempos
 
 
+_BEAT_THIS_CACHE: dict = {}
+
+
 def extract_tempo_map(audio_path: Path, cfg: PipelineConfig) -> TimeAxis:
-    """Run CPJKU/beat_this on CUDA (or CPU fallback) to build TimeAxis."""
+    """Run CPJKU/beat_this on CUDA (or CPU fallback) to build TimeAxis (cached across runs)."""
     print("[Stage 2A] Tracking beats & tempo map (beat_this)...")
     try:
         import torch
         from beat_this.inference import File2Beats
 
         dev = cfg.device if (cfg.device == "cuda" and torch.cuda.is_available()) else "cpu"
-        tracker = File2Beats(checkpoint_path="final0", device=dev, dbn=False)
+        tracker = _BEAT_THIS_CACHE.get(dev)
+        if tracker is None:
+            tracker = File2Beats(checkpoint_path="final0", device=dev, dbn=False)
+            _BEAT_THIS_CACHE[dev] = tracker
         beats, _downbeats = tracker(str(audio_path))
         tempos = build_tempo_map_from_beats(
             np.asarray(beats),

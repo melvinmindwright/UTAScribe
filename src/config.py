@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Dict, Tuple
 
 
-UTASCRIBE_VERSION = "3.8.9b"
+UTASCRIBE_VERSION = "3.8.9f"
 
 VOICE_RANGE_PRESETS: Dict[str, Tuple[float, float]] = {
     "Low (Bass / Baritone: 60-850 Hz)": (60.0, 850.0),

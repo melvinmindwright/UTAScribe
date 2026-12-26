@@ -123,6 +123,81 @@ def build_consonant_preserved_vocal(
         return lead_dry_wav
 
 
+def _detect_separator_accel() -> tuple[bool, int]:
+    """Detect CUDA availability and pick a safe VRAM-aware batch size for audio-separator."""
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return False, 1
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+        if vram_gb >= 12.0:
+            return True, 4
+        if vram_gb >= 7.5:
+            return True, 2
+        return True, 1
+    except Exception:
+        return False, 1
+
+
+def _release_cuda_cache() -> None:
+    try:
+        import gc, torch
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _build_separator(
+    model_cache_dir: Path,
+    output_dir: Path,
+    ensemble_preset: Optional[str] = None,
+):
+    """Create an audio-separator Separator with automatic CUDA FP16 autocast and safe batching."""
+    from audio_separator.separator import Separator
+
+    use_cuda, batch_size = _detect_separator_accel()
+    base_kwargs = {
+        "model_file_dir": str(model_cache_dir),
+        "output_dir": str(output_dir),
+        "output_format": "WAV",
+    }
+    if ensemble_preset is not None:
+        base_kwargs["ensemble_preset"] = ensemble_preset
+
+    accel_kwargs = dict(base_kwargs)
+    if use_cuda:
+        accel_kwargs["use_autocast"] = True
+        accel_kwargs["mdxc_params"] = {
+            "segment_size": 256,
+            "override_model_segment_size": False,
+            "batch_size": batch_size,
+            "overlap": 8,
+            "pitch_shift": 0,
+        }
+        accel_kwargs["mdx_params"] = {
+            "hop_length": 1024,
+            "segment_size": 256,
+            "overlap": 0.25,
+            "batch_size": batch_size,
+            "enable_denoise": False,
+        }
+        accel_kwargs["vr_params"] = {
+            "batch_size": min(batch_size * 2, 8),
+            "window_size": 512,
+            "aggression": 5,
+            "enable_tta": False,
+            "enable_post_process": False,
+            "post_process_threshold": 0.2,
+            "high_end_process": False,
+        }
+    try:
+        return Separator(**accel_kwargs)
+    except TypeError:
+        return Separator(**base_kwargs)
+
+
 def _run_dereverb_model(
     model_name: str,
     rev_in: Path,
@@ -130,15 +205,11 @@ def _run_dereverb_model(
     model_cache_dir: Path,
 ) -> Optional[Path]:
     """Run a single audio-separator de-reverb/de-echo checkpoint and return the dry stem path."""
-    from audio_separator.separator import Separator
-
-    sep_rev = Separator(
-        model_file_dir=str(model_cache_dir),
-        output_dir=str(step1c_dir),
-        output_format="WAV",
-    )
+    sep_rev = _build_separator(model_cache_dir, step1c_dir)
     sep_rev.load_model(model_filename=model_name)
     rev_paths = _resolve_outputs(step1c_dir, sep_rev.separate(str(rev_in)))
+    del sep_rev
+    _release_cuda_cache()
     dry_stem = _pick_stem(
         rev_paths,
         (
@@ -226,21 +297,14 @@ def separate_and_clean_vocals(
         step1a_dir = stems_dir / "step1a"
         step1a_dir.mkdir(parents=True, exist_ok=True)
         if cfg.vocal_preset.lower().endswith((".ckpt", ".onnx", ".pth", ".yaml")):
-            sep_main = Separator(
-                model_file_dir=str(cfg.model_cache_dir),
-                output_dir=str(step1a_dir),
-                output_format="WAV",
-            )
+            sep_main = _build_separator(cfg.model_cache_dir, step1a_dir)
             sep_main.load_model(model_filename=cfg.vocal_preset)
         else:
-            sep_main = Separator(
-                model_file_dir=str(cfg.model_cache_dir),
-                output_dir=str(step1a_dir),
-                output_format="WAV",
-                ensemble_preset=cfg.vocal_preset,
-            )
+            sep_main = _build_separator(cfg.model_cache_dir, step1a_dir, ensemble_preset=cfg.vocal_preset)
             sep_main.load_model()
         main_paths = _resolve_outputs(step1a_dir, sep_main.separate(str(song_path)))
+        del sep_main
+        _release_cuda_cache()
 
         vocals_path = _pick_stem(main_paths, ("(vocals)", "_vocals", "vocals"), exclude=("instrumental", "no_vocals"))
         inst_path = _pick_stem(main_paths, ("(instrumental)", "instrumental", "no_vocals", "other"))
@@ -261,21 +325,14 @@ def separate_and_clean_vocals(
         kara_in = step1b_dir / "input_audio.wav"
         shutil.copy2(current_vocal, kara_in)
         if cfg.karaoke_preset.lower().endswith((".ckpt", ".onnx", ".pth", ".yaml")):
-            sep_kara = Separator(
-                model_file_dir=str(cfg.model_cache_dir),
-                output_dir=str(step1b_dir),
-                output_format="WAV",
-            )
+            sep_kara = _build_separator(cfg.model_cache_dir, step1b_dir)
             sep_kara.load_model(model_filename=cfg.karaoke_preset)
         else:
-            sep_kara = Separator(
-                model_file_dir=str(cfg.model_cache_dir),
-                output_dir=str(step1b_dir),
-                output_format="WAV",
-                ensemble_preset=cfg.karaoke_preset,
-            )
+            sep_kara = _build_separator(cfg.model_cache_dir, step1b_dir, ensemble_preset=cfg.karaoke_preset)
             sep_kara.load_model()
         kara_paths = _resolve_outputs(step1b_dir, sep_kara.separate(str(kara_in)))
+        del sep_kara
+        _release_cuda_cache()
         lead_only = _pick_stem(
             kara_paths,
             ("(vocals)", "(lead", "vocals", "lead"),
