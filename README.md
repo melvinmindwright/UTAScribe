@@ -1,8 +1,10 @@
 # UTAScribe Studio
 
-**UTAScribe** (`v3.6.6`) is a free, local, 1-click vocal transcription, tuning, and Auto-Mix studio for **OpenUTAU** (`.ustx`), **classic UTAU** (`.ust`), and **Synthesizer V Studio 2** (`.svp`). Drop in any mixed song and its lyrics, and UTAScribe separates the lead vocal, extracts tempo, neural singing MIDI, continuous pitch/expression curves, and aligned syllable notes — ready to open and render immediately.
+> **Status: Experimental / Public Preview (`v3.8.1-alpha`)** — UTAScribe is under active development. The default pipeline (`MMS_FA` + `OpenVPI GAME` + `FCPE`) already produces usable vocal projects, while newer features like `HubertFA` singing alignment are tagged `(Experimental)` and actively being tuned. Bug reports, edge-case songs, and pull requests are welcome!
 
-> **Non-Commercial Model Weights Notice:** UTAScribe's source code is open source, and no model weights are bundled in this repository. On first run, the app automatically downloads third-party pretrained models — including **OpenVPI `GAME` v1.0.3** (`CC BY-NC-SA 4.0`) and **Meta `MMS_FA`** (`CC BY-NC 4.0`) — which are licensed for **non-commercial use only**. See [THIRD\_PARTY\_NOTICES.md](https://www.google.com/search?q=THIRD_PARTY_NOTICES.md) for full licenses and attributions.
+**UTAScribe** (`v3.8.1-alpha`) is a free, local, 1-click vocal transcription, tuning, and Auto-Mix studio for **OpenUTAU** (`.ustx`), **classic UTAU** (`.ust`), and **Synthesizer V Studio 2** (`.svp`). Drop in any mixed song and its lyrics, and UTAScribe separates the lead vocal, extracts tempo, neural singing MIDI, continuous pitch/expression curves, and aligned syllable notes — ready to open and render immediately.
+
+> **Non-Commercial Model Weights Notice:** UTAScribe's source code is open source, and no model weights are bundled in this repository. On first run, the app automatically downloads third-party pretrained models — including **OpenVPI `GAME` v1.0.3** (`CC BY-NC-SA 4.0`), **Meta `MMS_FA`** (`CC BY-NC 4.0`), and optional **SingAlign / HubertFA** (`CC BY-NC-SA 4.0`) — which are licensed for **non-commercial use only**. See [THIRD\_PARTY\_NOTICES.md](https://www.google.com/search?q=THIRD_PARTY_NOTICES.md) for full licenses and attributions.
 
 ---
 
@@ -17,7 +19,7 @@
    - **Continuous Pitch & Human Expression:** `torchfcpe` (CUDA) extracts frame-level F0 pitch curves, and `pyworld` (WORLD D4C) extracts loudness, tension, breathiness, and voicing envelopes.
 3. **Stage 3 — Lyric Alignment & Syllable Cleanup**
    - Auto-fetches lyrics from **LRCLIB** using embedded audio metadata (`ffprobe`) or clean filename parsing.
-   - Aligns lyrics locally on GPU with **Meta `MMS_FA`** (`torchaudio`) — or optionally via **Music.AI** cloud alignment (Bring Your Own API Key in *Advanced Engine Options*).
+   - Aligns lyrics locally on GPU with **Meta `MMS_FA`** (`torchaudio`, stable default) — or optionally with **SingAlign / HubertFA** (`Experimental`, isolated into `<SongName>_HubertFA` so it never overwrites your stable track).
    - Applies P-center onset snapping, GAME note-boundary alignment, phrase-attack scoop recovery, and multi-syllable/continuation (`+` / `+~`) cleanup.
 4. **Stage 4–5 — Multi-DAW Export, Preview & Auto-Mix**
    - Exports **`.ustx`** (OpenUTAU / DiffSinger), **`.ust`** (classic UTAU), **`.svp`** (Synthesizer V Studio 2, pre-linked to `off_vocal.wav` with Hybrid *AI Base + Human Envelope* curves), plus `off_vocal.wav`.
@@ -62,7 +64,7 @@
   1. Drop in an audio file (`.wav`, `.flac`, `.mp3`, `.m4a`, etc.).
   2. Click **Auto-Fetch Lyrics** (via LRCLIB) or paste your own lyrics.
   3. Click **Transcribe** to generate `.ustx`, `.ust`, `.svp`, and `off_vocal.wav`.
-  4. *(Optional)* Open **Advanced Engine Options** to switch the Note Extractor (`game_large` / `game_small` / `heuristic`), toggle karaoke/dereverb options, set your default SynthV singer, or enter an optional **Music.AI** API key + Workflow Slug for cloud syllable alignment.
+  4. *(Optional)* Open **Advanced Engine Options** to switch the Note Extractor (`game_large` / `game_small` / `heuristic`), switch the Lyric Aligner (`MMS_FA` stable default vs. `HubertFA` experimental local singing aligner), toggle karaoke/dereverb options, or set your default SynthV singer.
 - **Tab 2 (`2. Tools`):** Utilities for converting `.ustx` to `.svp`, headless DiffSinger rendering, Auto-Mix, and acoustic QA.
 
 ### CLI Usage
@@ -75,9 +77,9 @@ You can also run the pipeline directly from the command line:
 
 ---
 
-## Optional: Music.AI Cloud Alignment (BYOK)
+## Optional: HubertFA Local Singing Alignment (Experimental)
 
-UTAScribe runs 100% locally by default. If you want to test commercial singing syllable alignment on difficult tracks, you can optionally supply your own **Music.AI** Pay-As-You-Go API key and Workflow Slug inside **Advanced Engine Options**. No audio is sent to any external API unless you explicitly enter a key.
+UTAScribe runs 100% locally with **no API keys or paid cloud services**. By default, Stage 3 uses **Meta `MMS_FA`** and writes to `output\<SongName>\`. Inside **Advanced Engine Options**, you can also test **SingAlign / HubertFA** (`Experimental`), which runs locally on your GPU and writes to an isolated `output\<SongName>_HubertFA\` folder so it never overwrites your stable project.
 
 ---
 
@@ -90,5 +92,5 @@ UTAScribe runs 100% locally by default. If you want to test commercial singing s
 
 ## Licensing & Attribution
 
-- **UTAScribe source code:** Licensed under the **GNU General Public License v3.0 (GPL-3.0)** *(compatible with `spotify/pedalboard` GPL-3.0; if `pedalboard` is kept as an optional extra, UTAScribe's own code may also be dual-licensed or released under MIT)*.
-- **Third-party libraries & pretrained model weights:** Governed by their respective upstream licenses, including **CC BY-NC-SA 4.0** (OpenVPI `GAME`) and **CC BY-NC 4.0** (Meta `MMS_FA`). Please review [THIRD\_PARTY\_NOTICES.md](https://www.google.com/search?q=THIRD_PARTY_NOTICES.md) before redistributing or using outputs in commercial workflows.
+- **UTAScribe source code:** Licensed under the **MIT License** (see [LICENSE](https://www.google.com/search?q=LICENSE)).
+- **Third-party libraries & pretrained model weights:** Governed by their respective upstream licenses, including **CC BY-NC-SA 4.0** (OpenVPI `GAME`, SingAlign `HubertFA`), **CC BY-NC 4.0** (Meta `MMS_FA`), and **GPL-3.0** (`spotify/pedalboard` installed separately via PyPI). Please review [THIRD\_PARTY\_NOTICES.md](https://www.google.com/search?q=THIRD_PARTY_NOTICES.md) before redistributing or using outputs in commercial workflows.
