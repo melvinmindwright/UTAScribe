@@ -1,0 +1,143 @@
+"""Configuration dataclasses for UTAScribe v3.1 (Rock Punch Expression & Auto-Mix)."""
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, Tuple
+
+
+UTASCRIBE_VERSION = "3.8.1"
+
+VOICE_RANGE_PRESETS: Dict[str, Tuple[float, float]] = {
+    "Low (Bass / Baritone: 60-850 Hz)": (60.0, 850.0),
+    "Standard (Full Vocal: 65-1400 Hz)": (65.0, 1400.0),
+    "High (Soprano / Falsetto: 120-1600 Hz)": (120.0, 1600.0),
+}
+
+NOTE_EXTRACTOR_PRESETS: Dict[str, str] = {
+    "OpenVPI GAME v1.0.3 Large (Neural Singing MIDI — Recommended)": "game_large",
+    "OpenVPI GAME v1.0.3 Small (Fast Neural Singing MIDI)": "game_small",
+    "Classic F0 Heuristic (Vibrato Slicer)": "heuristic",
+}
+
+LYRIC_ALIGNER_PRESETS: Dict[str, str] = {
+    "MMS_FA (Stable Default — Proven Timing)": "mms_fa",
+    "HubertFA English (Experimental — Saves to _HubertFA Folder)": "hubertfa",
+}
+
+F0_BACKEND_PRESETS: Dict[str, str] = {
+    "Auto (FCPE CUDA -> SwiftF0 Fallback)": "auto",
+    "FCPE (Fast Neural F0 on CUDA)": "fcpe",
+    "SwiftF0 (Classic Lightweight CPU)": "swiftf0",
+}
+
+EXPRESSION_PRESETS: Dict[str, str] = {
+    "Rock Punch (Default — Full Voicing, Low Breath)": "rock_punch",
+    "Natural Singer (Balanced)": "natural",
+    "Airy Ballad (Soft / Breathy)": "airy_ballad",
+}
+
+
+
+COMMON_SYNTHV_SINGERS = [
+    "ANRI Arcane RDX",
+    "(None — Pick Manually in SynthV)",
+    "Natalie",
+    "Solaria",
+    "Eleanor Forte AI",
+    "Kasane Teto AI",
+    "Asterian",
+    "Felicia",
+    "Sheena",
+    "Mai",
+    "Kevin",
+    "Ninezero",
+    "Ritchy",
+    "Hayden",
+]
+
+@dataclass
+class PipelineConfig:
+    """End-to-end configuration for UTAScribe v3.1."""
+
+    # Output & caching
+    output_dir: Path = field(default_factory=lambda: Path("output"))
+    model_cache_dir: Path = field(default_factory=lambda: Path("models"))
+
+    # Stage 1: Vocal Separation & De-Echo / De-Reverb
+    vocal_only: bool = False
+    skip_karaoke: bool = True   # Opt-in (--karaoke): karaoke models often strip double-tracked lead vocals
+    keep_backing_in_off_vocal: bool = False  # Mix karaoke backing harmonies back into off_vocal.wav
+    skip_dereverb: bool = False
+    use_deecho_model: bool = False  # v3.0.6: Default to Anvuew De-Reverb (preserves double-tracked choruses); opt-in De-Echo for heavy delay
+    consonant_restore_mix: float = 0.18  # Blend high-freq (>3.5 kHz) pre-dereverb consonants for Step 3 alignment
+    vocal_preset: str = "melband_roformer_big_beta6x.ckpt"
+    karaoke_preset: str = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
+    dereverb_model: str = "dereverb-echo_mel_band_roformer_sdr_10.0169.ckpt"
+    dereverb_fallback_model: str = (
+        "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt"
+    )
+
+    # Stage 2: Tempo, Neural F0 & Acoustic Expression
+    device: str = "cuda"
+    f0_backend: str = "auto"  # "auto" (FCPE -> SwiftF0), "fcpe", or "swiftf0"
+    note_extractor: str = "game_large"  # v3.6.0: "game_large" | "game_small" | "heuristic"
+    game_language: str = "en"
+    game_nsteps: int = 8
+    game_seg_threshold: float = 0.2
+    game_seg_radius: int = 2
+    game_est_threshold: float = 0.2
+    constant_bpm: bool = False
+    default_bpm: float = 120.0
+    bpm_multiplier: float = 1.0  # 0.5 = half-time, 1.0 = normal, 2.0 = double-time
+    auto_normalize_bpm: bool = True  # Fold half/double-time outliers into 85..170 BPM when bpm_multiplier == 1.0
+    bpm_norm_min: float = 85.0
+    bpm_norm_max: float = 170.0
+    pitch_hold_ms: float = 50.0  # v3.0.4: catch fast 16th-note words ("eye", "for", "my")
+    vibrato_seg_median_ms: float = 180.0  # v3.0: Full 5.5 Hz vibrato cycle (180 ms) for note segmentation
+    loudness_gate_db: float = -38.0
+    echo_tail_drop_db: float = 18.0       # Suppress discrete delay echoes >= 18 dB quieter than recent vocal peak
+    echo_tail_ceiling_db: float = -36.0   # Only apply echo-tail gate below -36 dBFS (never touches normal vocals)
+    echo_tail_window_sec: float = 1.0     # Causal lookback window for trailing delay echoes
+    f0_confidence_threshold: float = 0.55
+    fmin_hz: float = 65.0    # C2 (MIDI 36) — full bass-to-soprano vocal range
+    fmax_hz: float = 1400.0  # F6 (MIDI 89) — captures high soprano & falsetto belts
+
+    # Stage 2C: Multi-Parameter Human Expression Extraction (Hybrid "AI Base + Human Envelope")
+    enable_human_expression: bool = True   # Extract tension, breathiness, voicing, loudness from lead_dry.wav
+    expression_preset: str = "rock_punch"  # v3.1.0: "rock_punch" | "natural" | "airy_ballad"
+    expression_strength: float = 0.75      # 0.0..1.0 intensity scaling for SynthV & DiffSinger curves
+    enable_tension_curve: bool = True      # Spectral tilt + CPP -> SynthV tension / DiffSinger tenc
+    enable_breathiness_curve: bool = True  # WORLD D4C / HNR -> SynthV breathiness / DiffSinger brec
+    enable_voicing_curve: bool = True      # Periodic ratio -> SynthV voicing / DiffSinger voic
+    enable_gender_curve: bool = False      # Optional subtle formant shift -> SynthV gender / DiffSinger genc
+
+    # Stage 3: Forced Alignment, P-Center Vowel-Onset Snap & Cross-Referencing
+    lyric_aligner: str = "mms_fa"      # v3.7.3: "mms_fa" (stable default) | "hubertfa" (experimental, separate _HubertFA project)
+    enable_pcenter_snap: bool = True   # v3.0: Snap consonant-initial word starts to acoustic vowel P-center
+    game_boundary_snap_ms: float = 140.0  # v3.6.1: Snap early word starts to GAME pitch-change note boundaries
+    pcenter_max_shift_ms: float = 40.0  # Max forward shift from consonant onset to vowel nucleus
+    min_note_ticks: int = 30  # Fallback floor (1/16th of a quarter note at 480 PPQ)
+    min_note_ms: float = 45.0  # Millisecond-aware minimum note duration (safe across half/double-time BPMs)
+    low_confidence_threshold: float = 0.45
+    min_word_split_gap_sec: float = 0.04
+    keep_adlibs: bool = False  # Off by default so reverb/breath tails never become loud "a" barks
+    adlib_min_duration_sec: float = 0.30
+    adlib_min_isolation_sec: float = 0.25  # Must be separated from neighbor words by >= 250 ms
+    adlib_lyric: str = "a"
+    legato_bridge_max_ms: float = 160.0  # Bridge tiny intra-phrase consonant gaps (<= 160 ms) for smooth legato
+    max_continuation_gap_ms: float = 150.0  # Never stretch a word across >150 ms silence to reach an orphan '+'/'+~'
+    short_word_min_pad_ms: float = 110.0  # Give ultra-short words (< 95 ms) room to articulate into trailing rests
+    short_note_spike_max_ms: float = 95.0  # Guard short consonant-onset notes against isolated pitch spikes
+    short_note_spike_semitones: int = 3  # Clamp isolated >3-semitone spikes on short notes to nearer neighbor
+
+    # Stage 4: OpenUTAU (.ustx) & Synthesizer V Studio 2 (.svp) Export
+    resolution: int = 480
+    phonemizer: str = "OpenUtau.Core.DiffSinger.DiffSingerEnglishPhonemizer"
+    pitd_simplify_epsilon_cents: float = 8.0
+    pitd_smooth_sigma: float = 1.5   # Smooth raw F0 micro-jitter in pitd
+    pitd_max_cents: int = 350        # Prevent harsh octave/consonant cliff spikes
+    enable_dyn_curve: bool = True    # Extract vocal loudness envelope from lead_dry.wav
+    export_svp: bool = True          # Also export native Synthesizer V Studio 2 (.svp) JSON project
+    svp_default_singer: str = "ANRI Arcane RDX"     # v3.2.0: Auto-load this SynthV voice database when opening .svp
+    svp_vocal_mode: str = ""         # Optional SynthV vocalModePreset (e.g. Power, Solid, Clear)
+    svp_include_pitch_delta: bool = False  # Keep False for Hybrid "AI Base + Human Envelope" (instantMode=True)
+    export_legacy_ust: bool = True

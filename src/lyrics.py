@@ -1,0 +1,184 @@
+"""English lyric normalization and phonetic syllable estimation for OpenUTAU EN to JA."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import lru_cache
+import re
+import unicodedata
+from typing import List, Optional
+
+try:
+    import pyphen  # type: ignore
+
+    _HYPHENATOR = pyphen.Pyphen(lang="en_US")
+except Exception:
+    _HYPHENATOR = None
+
+_G2P_INSTANCE = None
+_G2P_CHECKED = False
+
+
+def _get_g2p():
+    """Lazy-load g2p_en if installed so phonetic syllable counting works automatically."""
+    global _G2P_INSTANCE, _G2P_CHECKED
+    if not _G2P_CHECKED:
+        _G2P_CHECKED = True
+        try:
+            from g2p_en import G2p  # type: ignore
+
+            _G2P_INSTANCE = G2p()
+        except Exception:
+            _G2P_INSTANCE = None
+    return _G2P_INSTANCE
+
+
+_SECTION_TAG_RE = re.compile(r"\[[^\]]*\]|\([^)]*\)")
+_REPEAT_RE = re.compile(r"\b[xX]\d+\b")
+_NON_ALPHA_KEEP_APOSTROPHE_RE = re.compile(r"[^a-zA-Z'\-\s]")
+_VOWEL_CLUSTER_RE = re.compile(r"[aeiouy]+", re.IGNORECASE)
+
+# Common English words whose sung syllable count is often mis-estimated by simple rules.
+_SYLLABLE_OVERRIDES: dict[str, int] = {
+    "fire": 2,
+    "hour": 2,
+    "our": 1,
+    "flower": 2,
+    "power": 2,
+    "forever": 3,
+    "every": 2,
+    "everything": 3,
+    "different": 2,
+    "beautiful": 3,
+    "quiet": 2,
+    "real": 1,
+    "world": 1,
+    "through": 1,
+    "you're": 1,
+    "i'm": 1,
+    "we're": 1,
+    "they're": 1,
+    "don't": 1,
+    "won't": 1,
+    "can't": 1,
+    "didn't": 2,
+    "couldn't": 2,
+    "wouldn't": 2,
+    "shouldn't": 2,
+    "isn't": 2,
+    "wasn't": 2,
+    "haven't": 2,
+    "gonna": 2,
+    "wanna": 2,
+    "gotta": 2,
+    "kinda": 2,
+    "outta": 2,
+    "tryna": 2,
+    "baby": 2,
+    "maybe": 2,
+    "tonight": 2,
+    "away": 2,
+    "again": 2,
+    "heaven": 2,
+    "broken": 2,
+    "falling": 2,
+    "calling": 2,
+    "running": 2,
+    "nothing": 2,
+    "something": 2,
+    "someone": 2,
+}
+
+
+@dataclass(frozen=True)
+class LyricWord:
+    """Normalized word ready for both MMS_FA alignment and OpenUTAU EN to JA."""
+
+    index: int
+    display: str      # Plain English written into OpenUTAU note lyric
+    align_token: str  # Lowercase a-z + ' token passed to torchaudio MMS_FA
+    syllables: int    # Estimated syllable count (used to decide '+' vs '+~')
+
+
+def count_arpabet_syllables(phonemes: List[str]) -> int:
+    """Count phonetic syllables from an ARPAbet phoneme list (vowel nuclei end in 0/1/2)."""
+    count = sum(1 for ph in phonemes if ph and ph[-1] in ("0", "1", "2"))
+    return max(1, count) if phonemes else 0
+
+
+@lru_cache(maxsize=4096)
+def _phonetic_syllable_count(word: str) -> Optional[int]:
+    """Return phonetic vowel-nucleus count via g2p_en if available, else None."""
+    g2p = _get_g2p()
+    if g2p is None:
+        return None
+    try:
+        phones = [p for p in g2p(word) if p.strip()]
+        cnt = count_arpabet_syllables(phones)
+        return cnt if cnt > 0 else None
+    except Exception:
+        return None
+
+
+def estimate_english_syllables(word: str) -> int:
+    """Estimate English syllable count: overrides -> phonetic g2p_en -> pyphen -> vowel heuristic."""
+    cleaned = word.strip().lower().strip("'")
+    if not cleaned:
+        return 1
+    if cleaned in _SYLLABLE_OVERRIDES:
+        return _SYLLABLE_OVERRIDES[cleaned]
+
+    phonetic_cnt = _phonetic_syllable_count(cleaned)
+    if phonetic_cnt is not None:
+        return phonetic_cnt
+
+    if _HYPHENATOR is not None:
+        parts = [p for p in _HYPHENATOR.inserted(cleaned).split("-") if p]
+        if parts:
+            return max(1, len(parts))
+
+    # Fallback vowel-cluster heuristic
+    alpha_only = re.sub(r"[^a-z]", "", cleaned)
+    if not alpha_only:
+        return 1
+    clusters = _VOWEL_CLUSTER_RE.findall(alpha_only)
+    count = len(clusters)
+    if alpha_only.endswith("e") and not alpha_only.endswith("le") and count > 1:
+        count -= 1
+    return max(1, count)
+
+
+def parse_english_lyrics(raw_text: str) -> List[LyricWord]:
+    """Strip non-sung markers and return normalized LyricWord list."""
+    # Remove bracketed/parenthetical tags like [Chorus], [Verse 1], (x2)
+    text = _SECTION_TAG_RE.sub(" ", raw_text)
+    text = _REPEAT_RE.sub(" ", text)
+    # Normalize curly apostrophes and dashes
+    text = text.replace("\u2019", "'").replace("\u2018", "'").replace("\u2014", " ").replace("\u2013", " ")
+    # v3.3.0: Fold Latin diacritics (e.g., "façade" -> "facade", "café" -> "cafe", "naïve" -> "naive")
+    # so accented characters are never stripped into mid-word whitespace splits.
+    text = "".join(ch for ch in unicodedata.normalize("NFKD", text) if unicodedata.category(ch) != "Mn")
+    text = _NON_ALPHA_KEEP_APOSTROPHE_RE.sub(" ", text)
+
+    # Split hyphenated compounds into separate singable words (e.g., "well-known" -> "well", "known")
+    raw_tokens = []
+    for chunk in text.split():
+        for sub in chunk.split("-"):
+            sub = sub.strip("'")
+            if sub:
+                raw_tokens.append(sub)
+
+    words: List[LyricWord] = []
+    for raw in raw_tokens:
+        align_tok = re.sub(r"[^a-z']", "", raw.lower())
+        if not align_tok or not any(ch.isalpha() for ch in align_tok):
+            continue
+        display = raw.lower()
+        words.append(
+            LyricWord(
+                index=len(words),
+                display=display,
+                align_token=align_tok,
+                syllables=estimate_english_syllables(display),
+            )
+        )
+    return words
