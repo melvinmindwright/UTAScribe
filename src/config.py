@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Dict, Tuple
 
 
-UTASCRIBE_VERSION = "3.8.4"
+UTASCRIBE_VERSION = "3.8.9b"
 
 VOICE_RANGE_PRESETS: Dict[str, Tuple[float, float]] = {
     "Low (Bass / Baritone: 60-850 Hz)": (60.0, 850.0),
@@ -117,7 +117,7 @@ class PipelineConfig:
     pcenter_max_shift_ms: float = 40.0  # Max forward shift from consonant onset to vowel nucleus
     min_note_ticks: int = 30  # Fallback floor (1/16th of a quarter note at 480 PPQ)
     min_note_ms: float = 45.0  # Millisecond-aware minimum note duration (safe across half/double-time BPMs)
-    low_confidence_threshold: float = 0.45
+    low_confidence_threshold: float = 0.18
     min_word_split_gap_sec: float = 0.04
     keep_adlibs: bool = False  # Off by default so reverb/breath tails never become loud "a" barks
     adlib_min_duration_sec: float = 0.30

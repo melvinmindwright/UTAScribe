@@ -543,12 +543,20 @@ def _ui_run_studio(
                     f"{export_line} — Hit Play below or inspect the Acoustic QA Diff.",
                 )
             else:
-                ds_line = f"\n(DiffSinger render skipped: {ds['error']})"
-                banner = _notify_banner_html(
-                    "Project Exported (OpenUtau-Chiaki Not Found)",
-                    f"{export_line} — Install OpenUtau-Chiaki from chiaki.ch/en/character/chiaki for 1-click browser renders.",
-                    tone="error",
-                )
+                err_msg = str(ds.get("error") or "Unknown render error")
+                ds_line = f"\n(DiffSinger render skipped: {err_msg})"
+                if "not found" in err_msg.lower() and "openutau" in err_msg.lower():
+                    banner = _notify_banner_html(
+                        "Project Exported (OpenUtau-Chiaki Not Found)",
+                        f"{export_line} — Install OpenUtau-Chiaki from chiaki.ch/en/character/chiaki for 1-click browser renders.",
+                        tone="error",
+                    )
+                else:
+                    banner = _notify_banner_html(
+                        "Project Exported (DiffSinger Render Issue)",
+                        f"{export_line} — {err_msg}",
+                        tone="error",
+                    )
         else:
             banner = _notify_banner_html(
                 "Project Exported!",
@@ -849,6 +857,460 @@ def _ui_generate_variants(
     )
 
 
+
+STUDIO_CSS = """
+/* UTAScribe Studio v3.8.5 — Tokenized Dark DAW Surface
+   Grounded in Fluent 2 (4px spacing ramp), IBM Carbon (dense tool groups),
+   Material 3 (60/40 Supporting Pane), and Apple HIG (progressive disclosure). */
+:root {
+  /* Ice Edge (#E4EED2, #108EF0, #0E52EC, #0A3EB7, #01040B) + Black Satin (#8E9097, #5D5F66, #3E3F46, #1F2029, #030304) */
+  --us-bg-canvas: #030304;
+  --us-bg-surface: #111218;
+  --us-bg-elevated: #1F2029;
+  --us-bg-hover: #2A2C37;
+  --us-border-subtle: #2B2D36;
+  --us-border-strong: #3E3F46;
+  --us-text-primary: #F4F6FA;
+  --us-text-secondary: #8E9097;
+  --us-text-muted: #5D5F66;
+  --us-accent: #108EF0;
+  --us-accent-hover: #0E52EC;
+  --us-accent-deep: #0A3EB7;
+  --us-ice-highlight: #E4EED2;
+  --us-ok: #10b981;
+  --us-warn: #f59e0b;
+  --us-sp-1: 4px;
+  --us-sp-2: 8px;
+  --us-sp-3: 12px;
+  --us-sp-4: 16px;
+  --us-sp-5: 20px;
+  --us-radius-sm: 6px;
+  --us-radius-md: 10px;
+  --us-radius-lg: 14px;
+}
+
+body, .gradio-container {
+  background: radial-gradient(ellipse 80% 38% at 15% -6%, rgba(16, 142, 240, 0.10), rgba(10, 62, 183, 0.04) 42%, var(--us-bg-canvas) 75%) !important;
+  background-color: var(--us-bg-canvas) !important;
+  color: var(--us-text-primary) !important;
+  font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif !important;
+}
+
+gradio-app {
+  display: block !important;
+  width: 100% !important;
+  background: var(--us-bg-canvas) !important;
+}
+
+.gradio-container {
+  max-width: 1480px !important;
+  width: 100% !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
+  padding: 12px 20px 24px 20px !important;
+}
+
+.us-lyrics-box textarea {
+  overflow-y: auto !important;
+  resize: vertical !important;
+  max-height: 320px !important;
+  scrollbar-width: thin;
+  scrollbar-color: #3E3F46 #111218;
+}
+
+/* Unified Top Header Bar */
+.us-header-wrap {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 13px 18px;
+  background:
+    radial-gradient(ellipse 52% 145% at 6% 0%, rgba(16, 142, 240, 0.24), rgba(10, 62, 183, 0.09) 46%, transparent 74%),
+    radial-gradient(ellipse 38% 120% at 92% 105%, rgba(244, 78, 141, 0.16), rgba(244, 78, 141, 0.04) 48%, transparent 74%),
+    linear-gradient(135deg, #161822 0%, #111218 55%, #0a0b10 100%);
+  border: 1px solid var(--us-border-strong);
+  border-bottom: 1px solid rgba(244, 78, 141, 0.30);
+  border-radius: var(--us-radius-lg);
+  margin-bottom: 12px;
+  box-shadow: inset 0 1px 0 rgba(228, 238, 210, 0.08), inset 0 -1px 0 rgba(244, 78, 141, 0.14), 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+.us-header-wrap::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.045;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 160 160' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+.us-header-wrap > * {
+  position: relative;
+  z-index: 1;
+}
+.us-brand-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.us-brand-mark {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #108EF0 0%, #0E52EC 58%, #F44E8D 100%);
+  border: 1px solid rgba(228, 238, 210, 0.32);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  font-size: 15px;
+  color: #F4F6FA;
+  letter-spacing: -0.5px;
+  box-shadow: 0 2px 14px rgba(16, 142, 240, 0.35), 0 0 12px rgba(244, 78, 141, 0.22), inset 0 1px 0 rgba(228, 238, 210, 0.35);
+}
+.us-brand-title {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--us-text-primary);
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+}
+.us-brand-ver {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(16, 142, 240, 0.14);
+  border: 1px solid rgba(16, 142, 240, 0.42);
+  color: var(--us-ice-highlight);
+  font-size: 11px;
+  font-weight: 600;
+  vertical-align: middle;
+}
+.us-brand-sub {
+  font-size: 12px;
+  color: var(--us-text-secondary);
+  margin-top: 2px;
+}
+.us-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.us-pill-hw {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #f8fafc;
+}
+.us-pill-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.us-alert-btn {
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--us-border-strong);
+  background: var(--us-bg-elevated);
+  color: var(--us-text-primary);
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.us-alert-btn:hover {
+  background: var(--us-bg-hover);
+  border-color: var(--us-accent);
+}
+
+/* Material 3 Supporting Pane Cards */
+.us-workspace-grid {
+  gap: 16px !important;
+  align-items: stretch !important;
+}
+.us-pane {
+  background: var(--us-bg-surface) !important;
+  border: 1px solid var(--us-border-subtle) !important;
+  border-radius: var(--us-radius-lg) !important;
+  padding: 16px !important;
+  gap: 12px !important;
+}
+
+/* Section Micro-Headers (Carbon/DAW Style) */
+.us-section-hdr {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 4px;
+  margin-bottom: 2px;
+}
+.us-section-title {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--us-text-secondary);
+}
+.us-cli-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: var(--us-bg-elevated);
+  border: 1px solid var(--us-border-subtle);
+  color: var(--us-text-secondary);
+}
+
+/* 4-Pill KPI Strip */
+.us-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.us-kpi-card {
+  background: var(--us-bg-elevated);
+  border: 1px solid var(--us-border-subtle);
+  border-radius: var(--us-radius-md);
+  padding: 8px 10px;
+}
+.us-kpi-label {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--us-text-muted);
+}
+.us-kpi-val {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--us-text-primary);
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+.us-kpi-meta {
+  font-size: 11px;
+  color: var(--us-text-muted);
+  margin-top: 6px;
+}
+
+/* Compact Dropzone & Inputs */
+.us-dropzone .file-preview, .us-dropzone .upload-container {
+  min-height: 92px !important;
+}
+.us-toggle-strip {
+  background: var(--us-bg-elevated);
+  border: 1px solid var(--us-border-subtle);
+  border-radius: var(--us-radius-md);
+  padding: 8px 12px !important;
+  gap: 12px !important;
+}
+
+/* Button Hierarchy (Primary / Secondary / Ghost) */
+button.primary {
+  background: linear-gradient(180deg, #108EF0 0%, #0E52EC 100%) !important;
+  border: 1px solid rgba(228, 238, 210, 0.32) !important;
+  color: #ffffff !important;
+  font-weight: 600 !important;
+  border-radius: var(--us-radius-md) !important;
+  min-height: 42px !important;
+  box-shadow: 0 2px 12px rgba(14, 82, 236, 0.32), inset 0 1px 0 rgba(228, 238, 210, 0.25) !important;
+}
+button.primary:hover {
+  background: linear-gradient(180deg, #0E52EC 0%, #0A3EB7 100%) !important;
+  box-shadow: 0 4px 16px rgba(16, 142, 240, 0.42) !important;
+}
+button.secondary {
+  background: var(--us-bg-elevated) !important;
+  border: 1px solid var(--us-border-strong) !important;
+  color: var(--us-text-primary) !important;
+  font-weight: 500 !important;
+  border-radius: var(--us-radius-md) !important;
+  min-height: 42px !important;
+}
+button.secondary:hover {
+  background: var(--us-bg-hover) !important;
+  border-color: var(--us-accent) !important;
+}
+.us-btn-ghost button, button.us-btn-ghost {
+  background: transparent !important;
+  border: 1px solid var(--us-border-subtle) !important;
+  color: var(--us-text-secondary) !important;
+  border-radius: var(--us-radius-md) !important;
+  min-height: 42px !important;
+}
+.us-btn-ghost button:hover, button.us-btn-ghost:hover {
+  background: var(--us-bg-elevated) !important;
+  color: var(--us-text-primary) !important;
+}
+.us-btn-ready button, button.us-btn-ready {
+  background: rgba(16, 185, 129, 0.22) !important;
+  border: 1px solid #10b981 !important;
+  color: #6ee7b7 !important;
+  font-weight: 600 !important;
+  border-radius: var(--us-radius-md) !important;
+  min-height: 42px !important;
+  box-shadow: 0 0 14px rgba(16, 185, 129, 0.35) !important;
+}
+.us-btn-ready button:hover, button.us-btn-ready:hover {
+  background: rgba(16, 185, 129, 0.34) !important;
+  color: #ffffff !important;
+}
+
+/* Accordions & Tabs */
+.us-accordion {
+  background: var(--us-bg-surface) !important;
+  border: 1px solid var(--us-border-subtle) !important;
+  border-radius: var(--us-radius-lg) !important;
+  margin-top: 12px !important;
+}
+.tab-nav {
+  border-bottom: 1px solid var(--us-border-subtle) !important;
+  gap: 8px !important;
+  margin-bottom: 12px !important;
+}
+.tab-nav button {
+  border-radius: var(--us-radius-sm) var(--us-radius-sm) 0 0 !important;
+  font-weight: 600 !important;
+  color: var(--us-text-secondary) !important;
+  padding: 8px 16px !important;
+}
+.tab-nav button.selected {
+  color: #ffffff !important;
+  border-bottom: 2px solid var(--us-accent) !important;
+  background: rgba(16, 142, 240, 0.12) !important;
+}
+.us-sublabel {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--us-text-muted);
+  margin: 8px 0 4px 0;
+}
+
+/* Responsive collapse on narrow screens */
+@media (max-width: 960px) {
+  .us-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+"""
+
+
+def _build_studio_theme():
+    """Return a dark-first Gradio theme compatible with Gradio 4.44 through 5.x."""
+    try:
+        return gr.themes.Base(
+            primary_hue=gr.themes.colors.blue,
+            neutral_hue=gr.themes.colors.slate,
+            radius_size=gr.themes.sizes.radius_md,
+            spacing_size=gr.themes.sizes.spacing_sm,
+        ).set(
+            body_background_fill="#030304",
+            body_background_fill_dark="#030304",
+            body_text_color="#F4F6FA",
+            body_text_color_dark="#F4F6FA",
+            body_text_color_subdued="#8E9097",
+            body_text_color_subdued_dark="#8E9097",
+            background_fill_primary="#111218",
+            background_fill_primary_dark="#111218",
+            background_fill_secondary="#1F2029",
+            background_fill_secondary_dark="#1F2029",
+            block_background_fill="#111218",
+            block_background_fill_dark="#111218",
+            block_border_color="#2B2D36",
+            block_border_color_dark="#2B2D36",
+            block_label_text_color="#D4D7DF",
+            block_label_text_color_dark="#D4D7DF",
+            input_background_fill="#1F2029",
+            input_background_fill_dark="#1F2029",
+            input_border_color="#3E3F46",
+            input_border_color_dark="#3E3F46",
+            border_color_primary="#2B2D36",
+            border_color_primary_dark="#2B2D36",
+        )
+    except Exception:
+        return None
+
+
+def _render_kpi_strip(report_json: Optional[str]) -> str:
+    """Render 4 compact KPI stat pills from alignment_report.json text."""
+    bpm_str = "—"
+    words_str = "—"
+    notes_str = "—"
+    flagged_str = "—"
+    words_color = "#f1f5f9"
+    flagged_color = "#f1f5f9"
+    meta_html = ""
+
+    raw = (report_json or "").strip()
+    if raw:
+        try:
+            data = json.loads(raw)
+            bpm = data.get("primary_bpm")
+            if isinstance(bpm, (int, float)) and bpm > 0:
+                bpm_str = f"{bpm:.1f}"
+            aligned = data.get("aligned_words")
+            total_w = data.get("total_words")
+            if isinstance(aligned, int) and isinstance(total_w, int) and total_w > 0:
+                words_str = f"{aligned}/{total_w}"
+                words_color = "#34d399" if aligned == total_w else "#fbbf24"
+            notes = data.get("total_notes")
+            if isinstance(notes, int):
+                notes_str = str(notes)
+            flagged = data.get("flagged_count")
+            if isinstance(flagged, int):
+                if isinstance(total_w, int) and total_w > 0:
+                    pct = int(round(100.0 * flagged / total_w))
+                    flagged_str = f"{flagged} ({pct}%)"
+                    flagged_color = "#34d399" if pct <= 25 else "#fbbf24"
+                else:
+                    flagged_str = str(flagged)
+            parts = []
+            elapsed = data.get("elapsed_sec")
+            if isinstance(elapsed, (int, float)):
+                parts.append(f"{elapsed:.1f}s")
+            for k in ("note_extractor", "lyric_aligner", "f0_backend"):
+                v = data.get(k)
+                if v:
+                    parts.append(str(v))
+            if parts:
+                meta_html = (
+                    '<div class="us-kpi-meta">'
+                    + html.escape(" · ".join(parts))
+                    + "</div>"
+                )
+        except Exception:
+            pass
+
+    return (
+        '<div class="us-kpi-grid">'
+        f'<div class="us-kpi-card"><div class="us-kpi-label">Tempo (BPM)</div>'
+        f'<div class="us-kpi-val">{html.escape(bpm_str)}</div></div>'
+        f'<div class="us-kpi-card"><div class="us-kpi-label">Words Aligned</div>'
+        f'<div class="us-kpi-val" style="color:{words_color};">{html.escape(words_str)}</div></div>'
+        f'<div class="us-kpi-card"><div class="us-kpi-label">Singing Notes</div>'
+        f'<div class="us-kpi-val">{html.escape(notes_str)}</div></div>'
+        f'<div class="us-kpi-card"><div class="us-kpi-label">Flagged</div>'
+        f'<div class="us-kpi-val" style="color:{flagged_color};">{html.escape(flagged_str)}</div></div>'
+        '</div>'
+        + meta_html
+    )
+
+
 def build_ui() -> gr.Blocks:
     st = _load_state()
     default_out_dir = _default_output_dir(st)
@@ -923,96 +1385,129 @@ def build_ui() -> gr.Blocks:
     saved_gestalt = st.get("last_gestalt_model", "")
     default_gestalt = saved_gestalt if saved_gestalt in gestalt_models else (gestalt_models[0] if gestalt_models else None)
 
-    cli_badge = (
-        f"OpenUtau-Chiaki ready ({detected_cli.parent})"
-        if detected_cli is not None
-        else "OpenUtau-Chiaki not installed yet — install from chiaki.ch/en/character/chiaki for 1-click browser renders"
+    cli_ready = detected_cli is not None
+    cli_dot = "#34d399" if cli_ready else "#fbbf24"
+    cli_short = (
+        f"OpenUtau-Chiaki ready ({detected_cli.parent.name})"
+        if cli_ready
+        else "OpenUtau-Chiaki not set (open Settings)"
     )
 
     is_gpu, hw_label = _detect_compute_device()
     print(f"[UTAScribe Studio v{UTASCRIBE_VERSION}] Compute device: {hw_label}")
-    hw_bg = "#064e3b" if is_gpu else "#78350f"
+    hw_bg = "rgba(6, 78, 59, 0.72)" if is_gpu else "rgba(120, 53, 15, 0.72)"
     hw_border = "#10b981" if is_gpu else "#f59e0b"
     hw_dot = "#34d399" if is_gpu else "#fbbf24"
     hw_safe = html.escape(hw_label)
+    cli_safe = html.escape(cli_short)
 
-    with gr.Blocks(title=f"UTAScribe Studio v{UTASCRIBE_VERSION}") as demo:
-        with gr.Row():
-            gr.Markdown(f"# UTAScribe Studio v{UTASCRIBE_VERSION}")
-            gr.HTML(
-                '<div style="display:flex;justify-content:flex-end;align-items:center;gap:8px;padding-top:8px;flex-wrap:wrap;">'
-                f'<span style="display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;'
-                f'border:1px solid {hw_border};background:{hw_bg};color:#fff;font-size:12px;font-weight:500;">'
-                f'<span style="width:7px;height:7px;border-radius:50%;background:{hw_dot};display:inline-block;"></span>'
-                f'{hw_safe}</span>'
-                '<button onclick="if(\'Notification\' in window){Notification.requestPermission();this.innerText=\'Alerts On\';}" '
-                'style="padding:5px 11px;border-radius:8px;border:1px solid #3b82f6;background:#1e3a8a;color:#fff;cursor:pointer;font-size:12px;">'
-                'Desktop Alerts</button></div>'
-            )
+    studio_theme = _build_studio_theme()
+    blocks_kwargs = {"title": f"UTAScribe Studio v{UTASCRIBE_VERSION}", "css": STUDIO_CSS}
+    if studio_theme is not None:
+        blocks_kwargs["theme"] = studio_theme
+
+    with gr.Blocks(**blocks_kwargs) as demo:
+        # Unified Studio Header Bar
+        gr.HTML(
+            '<div class="us-header-wrap">'
+            '<div class="us-brand-left">'
+            '<div class="us-brand-mark">US</div>'
+            '<div>'
+            f'<div class="us-brand-title">UTAScribe Studio'
+            f'<span class="us-brand-ver">v{html.escape(UTASCRIBE_VERSION)}</span></div>'
+            '<div class="us-brand-sub">Local GPU Vocal Transcription · OpenUTAU / SynthV / UTAU</div>'
+            '</div></div>'
+            '<div class="us-header-right">'
+            f'<span class="us-pill-hw" style="border:1px solid {hw_border};background:{hw_bg};">'
+            f'<span class="us-pill-dot" style="background:{hw_dot};"></span>{hw_safe}</span>'
+            '<button class="us-alert-btn" '
+            'onclick="if(\'Notification\' in window){Notification.requestPermission();this.innerText=\'Alerts On\';}">'
+            'Desktop Alerts</button>'
+            '</div></div>'
+        )
 
         with gr.Tabs():
             # ===============================================================
-            # TAB 1: STUDIO (Drop Song -> Run -> Listen & Export)
+            # TAB 1: STUDIO (Material 3 60/40 Supporting Pane)
             # ===============================================================
             with gr.Tab("1. Studio"):
-                with gr.Row():
-                    song_in = gr.File(label="1. Drop Song (.mp3 / .wav / .flac)", type="filepath", scale=2)
-                    with gr.Column(scale=3):
+                with gr.Row(equal_height=False, elem_classes=["us-workspace-grid"]):
+                    # --- Left Primary Workspace (~60%) ---
+                    with gr.Column(scale=3, elem_classes=["us-pane"]):
+                        gr.HTML(
+                            '<div class="us-section-hdr">'
+                            '<span class="us-section-title">1 · Input &amp; Lyrics</span>'
+                            '</div>'
+                        )
+                        song_in = gr.File(
+                            label="Drop Song (.mp3 / .wav / .flac)",
+                            type="filepath",
+                            elem_classes=["us-dropzone"],
+                        )
                         with gr.Row():
                             lrc_query = gr.Textbox(
-                                label="2. Lyrics Search (Auto-filled from filename)",
+                                label="Lyrics Search (Auto-filled from filename)",
                                 placeholder="Artist + Song Title",
-                                scale=3,
+                                scale=4,
                             )
                             lrc_btn = gr.Button("Search LRCLIB", variant="secondary", scale=1)
-                            lrc_clear_btn = gr.Button("Clear", scale=1)
+                            lrc_clear_btn = gr.Button("Clear", variant="secondary", elem_classes=["us-btn-ghost"], scale=1)
                         lrc_matches_state = gr.State({})
                         lrc_picker = gr.Dropdown(choices=[], label="Matched Lyrics")
 
-                lyrics_box = gr.Textbox(
-                    label="English Lyrics",
-                    lines=7,
-                    placeholder="Paste lyrics or click Search LRCLIB above...",
-                )
+                        lyrics_box = gr.Textbox(
+                            label="English Lyrics",
+                            lines=10,
+                            max_lines=14,
+                            placeholder="Paste lyrics or click Search LRCLIB above...",
+                            elem_classes=["us-lyrics-box"],
+                        )
 
-                with gr.Row():
-                    run_btn = gr.Button("Run UTAScribe", variant="primary", scale=3)
-                    t1_render_ds_btn = gr.Button("Re-Render DiffSinger", variant="secondary", scale=2)
-                    t1_open_btn = gr.Button("Open Folder", scale=1)
+                        with gr.Row():
+                            run_btn = gr.Button("Run UTAScribe", variant="primary", scale=3)
+                            t1_render_ds_btn = gr.Button("Re-Render DiffSinger", variant="secondary", scale=2)
+                            t1_open_btn = gr.Button("Open Folder", variant="secondary", elem_classes=["us-btn-ghost"], scale=1)
 
-                with gr.Row():
-                    auto_render_ds_cb = gr.Checkbox(
-                        value=default_auto_render_ds,
-                        label="Auto-Render & Auto-Mix (OpenUtau-Chiaki)",
-                    )
-                    export_ust_cb = gr.Checkbox(
-                        value=default_export_ust,
-                        label="Export .ust (Classic UTAU)",
-                    )
-                    export_svp_cb = gr.Checkbox(
-                        value=default_export_svp,
-                        label="Export .svp (SynthV)",
-                    )
+                        with gr.Row(elem_classes=["us-toggle-strip"]):
+                            auto_render_ds_cb = gr.Checkbox(
+                                value=default_auto_render_ds,
+                                label="Auto-Render & Auto-Mix",
+                            )
+                            export_ust_cb = gr.Checkbox(
+                                value=default_export_ust,
+                                label="Export .ust (UTAU)",
+                            )
+                            export_svp_cb = gr.Checkbox(
+                                value=default_export_svp,
+                                label="Export .svp (SynthV)",
+                            )
 
-                t1_notify = gr.HTML(value="")
+                        t1_status = gr.Textbox(label="Run Status", interactive=False, lines=2)
+                        t1_notify = gr.HTML(value="")
+                        active_ustx_state = gr.Textbox(value=default_ustx, visible=False)
 
-                with gr.Group():
-                    gr.Markdown(f"**In-Browser Audition** — _{cli_badge}_")
-                    with gr.Row():
+                    # --- Right Supporting Pane (~40%: KPI Strip + Audition + QA) ---
+                    with gr.Column(scale=2, elem_classes=["us-pane"]):
+                        gr.HTML(
+                            '<div class="us-section-hdr">'
+                            '<span class="us-section-title">2 · Audition &amp; Alignment QA</span>'
+                            f'<span class="us-cli-chip"><span class="us-pill-dot" style="background:{cli_dot};"></span>{cli_safe}</span>'
+                            '</div>'
+                        )
+                        t1_kpi_html = gr.HTML(value=_render_kpi_strip(""))
                         t1_mix_audio = gr.Audio(label="Auto-Mixed Full Song", type="filepath")
                         t1_vocal_audio = gr.Audio(label="DiffSinger Vocal (Solo)", type="filepath")
                         t1_ref_audio = gr.Audio(label="Original Singer (lead_dry.wav)", type="filepath")
-                    t1_qa_diff = gr.Textbox(
-                        label="Acoustic QA Diff (Top Bars to Check)",
-                        lines=5,
-                        interactive=False,
-                        placeholder="Auto-fills after DiffSinger render with onset lag, early cutoffs, and dropouts per bar...",
-                    )
+                        t1_qa_diff = gr.Textbox(
+                            label="Acoustic QA Diff (Top Bars to Check)",
+                            lines=5,
+                            interactive=False,
+                            placeholder="Auto-fills after DiffSinger render with onset lag, early cutoffs, and dropouts per bar...",
+                        )
 
-                t1_status = gr.Textbox(label="Status", interactive=False, lines=2)
-                active_ustx_state = gr.Textbox(value=default_ustx, visible=False)
-
-                with gr.Accordion("Settings (Auto-Saved)", open=False):
+                # --- Progressive Disclosure: Settings & Advanced ---
+                with gr.Accordion("Settings (Auto-Saved)", open=False, elem_classes=["us-accordion"]):
+                    gr.HTML('<div class="us-sublabel">DiffSinger &amp; OpenUtau-Chiaki</div>')
                     with gr.Row():
                         ds_cli_in = gr.Textbox(
                             label="OpenUtau-Chiaki Folder or OpenUtau.Cli.exe",
@@ -1020,8 +1515,8 @@ def build_ui() -> gr.Blocks:
                             placeholder=r"e.g. G:\OpenUtau-Chiaki or %LocalAppData%\OpenUtau.Chiaki\current",
                             scale=3,
                         )
-                        ds_cli_browse_btn = gr.Button("Browse...", scale=1)
-                        ds_cli_detect_btn = gr.Button("Detect & Refresh", scale=1)
+                        ds_cli_browse_btn = gr.Button("Browse...", variant="secondary", scale=1)
+                        ds_cli_detect_btn = gr.Button("Detect & Refresh", variant="secondary", scale=1)
                     with gr.Row():
                         ds_singer_dd = gr.Dropdown(
                             choices=ds_singers,
@@ -1038,13 +1533,15 @@ def build_ui() -> gr.Blocks:
                             10, 50, value=default_ds_steps, step=5,
                             label="Render Steps (20 = Recommended)",
                         )
+
+                    gr.HTML('<div class="us-sublabel">Output &amp; Mix Presets</div>')
                     with gr.Row():
                         out_dir_in = gr.Textbox(
                             label="Output Folder",
                             value=str(default_out_dir),
                             scale=3,
                         )
-                        out_browse_btn = gr.Button("Browse...", scale=1)
+                        out_browse_btn = gr.Button("Browse...", variant="secondary", scale=1)
                     with gr.Row():
                         studio_am_preset_dd = gr.Dropdown(
                             choices=list(AUTOMIX_LABEL_TO_KEY.keys()),
@@ -1110,52 +1607,63 @@ def build_ui() -> gr.Blocks:
             # TAB 2: TOOLS (Standalone Auto-Mix + Optional Gestalt)
             # ===============================================================
             with gr.Tab("2. Tools"):
-                gr.Markdown("### Standalone Auto-Mix & Vocal Polish")
-                gr.Markdown(
-                    "Polish any external vocal `.wav` (e.g., a final render from Synthesizer V or another OpenUTAU voicebank) "
-                    "against your project's `off_vocal.wav`."
-                )
-                with gr.Row():
-                    recent_dd = gr.Dropdown(
-                        choices=recent_files,
-                        value=default_ustx if default_ustx in recent_files else None,
-                        label="Active Project (.ustx — Auto-Synced from Studio)",
-                        scale=3,
-                    )
-                    refresh_btn = gr.Button("Refresh", scale=1)
-                    am_autofind_btn = gr.Button("Auto-Find WAVs", variant="secondary", scale=1)
-                    am_open_btn = gr.Button("Open Folder", scale=1)
-                with gr.Row():
-                    with gr.Column():
-                        am_vocal_file = gr.File(label="Drop Vocal (.wav)", type="filepath")
-                        am_vocal_path = gr.Textbox(
-                            label="Vocal Path",
-                            value=str(st.get("last_rendered_wav", "")),
-                            placeholder="Auto-filled from Studio render or drop any vocal WAV",
+                with gr.Row(equal_height=False, elem_classes=["us-workspace-grid"]):
+                    with gr.Column(scale=3, elem_classes=["us-pane"]):
+                        gr.HTML(
+                            '<div class="us-section-hdr">'
+                            '<span class="us-section-title">Standalone Auto-Mix &amp; Vocal Polish</span>'
+                            '</div>'
+                            '<div style="font-size:12px;color:#94a3b8;margin-bottom:4px;">'
+                            "Polish any external vocal .wav (e.g., from Synthesizer V or OpenUTAU) against your project's off_vocal.wav."
+                            '</div>'
                         )
-                    with gr.Column():
-                        am_off_file = gr.File(label="Drop Off-Vocal (.wav — Optional)", type="filepath")
-                        am_off_path = gr.Textbox(
-                            label="Off-Vocal Path",
-                            value=default_off_vocal,
-                            placeholder="Auto-filled from project folder",
-                        )
-                with gr.Row():
-                    am_preset_dd = gr.Dropdown(
-                        choices=list(AUTOMIX_LABEL_TO_KEY.keys()),
-                        value=default_automix_preset,
-                        label="Mix Preset",
-                        scale=2,
-                    )
-                    am_boost_sl = gr.Slider(-4.0, 6.0, value=0.0, step=0.5, label="Vocal Offset (dB)", scale=1)
-                    am_run_btn = gr.Button("Run Auto-Mix", variant="primary", scale=2)
-                am_notify = gr.HTML(value="")
-                am_status = gr.Textbox(label="Auto-Mix Diagnostics", interactive=False, lines=3)
-                with gr.Row():
-                    am_mix_audio = gr.Audio(label="Full Auto-Mix", type="filepath")
-                    am_voc_audio = gr.Audio(label="Polished Solo Vocal", type="filepath")
+                        with gr.Row():
+                            recent_dd = gr.Dropdown(
+                                choices=recent_files,
+                                value=default_ustx if default_ustx in recent_files else None,
+                                label="Active Project (.ustx — Auto-Synced from Studio)",
+                                scale=3,
+                            )
+                            refresh_btn = gr.Button("Refresh", variant="secondary", elem_classes=["us-btn-ghost"], scale=1)
+                            am_autofind_btn = gr.Button("Auto-Find WAVs", variant="secondary", scale=1)
+                            am_open_btn = gr.Button("Open Folder", variant="secondary", elem_classes=["us-btn-ghost"], scale=1)
+                        with gr.Row():
+                            with gr.Column():
+                                am_vocal_file = gr.File(label="Drop Vocal (.wav)", type="filepath", elem_classes=["us-dropzone"])
+                                am_vocal_path = gr.Textbox(
+                                    label="Vocal Path",
+                                    value=str(st.get("last_rendered_wav", "")),
+                                    placeholder="Auto-filled from Studio render or drop any vocal WAV",
+                                )
+                            with gr.Column():
+                                am_off_file = gr.File(label="Drop Off-Vocal (.wav — Optional)", type="filepath", elem_classes=["us-dropzone"])
+                                am_off_path = gr.Textbox(
+                                    label="Off-Vocal Path",
+                                    value=default_off_vocal,
+                                    placeholder="Auto-filled from project folder",
+                                )
+                        with gr.Row():
+                            am_preset_dd = gr.Dropdown(
+                                choices=list(AUTOMIX_LABEL_TO_KEY.keys()),
+                                value=default_automix_preset,
+                                label="Mix Preset",
+                                scale=2,
+                            )
+                            am_boost_sl = gr.Slider(-4.0, 6.0, value=0.0, step=0.5, label="Vocal Offset (dB)", scale=1)
+                            am_run_btn = gr.Button("Run Auto-Mix", variant="primary", scale=2)
 
-                with gr.Accordion("Optional: Pitch Variants & Audition", open=False):
+                    with gr.Column(scale=2, elem_classes=["us-pane"]):
+                        gr.HTML(
+                            '<div class="us-section-hdr">'
+                            '<span class="us-section-title">Auto-Mix Audition &amp; Diagnostics</span>'
+                            '</div>'
+                        )
+                        am_mix_audio = gr.Audio(label="Full Auto-Mix", type="filepath")
+                        am_voc_audio = gr.Audio(label="Polished Solo Vocal", type="filepath")
+                        am_status = gr.Textbox(label="Auto-Mix Diagnostics", interactive=False, lines=4)
+                        am_notify = gr.HTML(value="")
+
+                with gr.Accordion("Optional: Pitch Variants & Audition", open=False, elem_classes=["us-accordion"]):
                     presets_cb = gr.CheckboxGroup(
                         choices=[
                             "Original Singer (Base F0)",
@@ -1195,16 +1703,16 @@ def build_ui() -> gr.Blocks:
                         aud4 = gr.Audio(label="Variant 4", type="filepath", visible=False)
                     t3_paths = gr.Textbox(label="Generated Files", lines=3, interactive=False)
 
-                with gr.Accordion("Optional: Gestalt Pitch Trainer", open=False):
+                with gr.Accordion("Optional: Gestalt Pitch Trainer", open=False, elem_classes=["us-accordion"]):
                     with gr.Row():
                         ust_folder_in = gr.Textbox(label="Reference .ust / .ustx / .svp Folder", value=default_folder, scale=3)
-                        t2_browse_btn = gr.Button("Browse...", scale=1)
+                        t2_browse_btn = gr.Button("Browse...", variant="secondary", scale=1)
                     with gr.Row():
                         model_name_in = gr.Textbox(label="Model Name", value="MyGestalt_v1")
                         epochs_sl = gr.Slider(20, 200, value=80, step=10, label="Epochs")
                         min_rms_sl = gr.Slider(2, 25, value=8, step=1, label="Min Expressiveness (cents RMS)")
                     with gr.Row():
-                        scan_btn = gr.Button("Scan Folder")
+                        scan_btn = gr.Button("Scan Folder", variant="secondary")
                         train_btn = gr.Button("Train Custom Pitch Style (CVAE)", variant="secondary")
                     t2_log = gr.Textbox(label="Trainer Output", lines=6, interactive=False)
 
@@ -1261,6 +1769,18 @@ def build_ui() -> gr.Blocks:
         lrc_picker.change(_do_lrc_pick, inputs=[lrc_picker, lrc_matches_state], outputs=[lyrics_box, t1_status])
         lrc_clear_btn.click(_do_lrc_clear, inputs=[], outputs=[lrc_matches_state, lrc_picker, lyrics_box, t1_status])
         voice_preset_dd.change(_apply_voice_preset, inputs=[voice_preset_dd], outputs=[fmin_sl, fmax_sl])
+        def _update_open_folder_btn(status_txt: str, ustx_path: str):
+            p = (ustx_path or "").strip().strip('"')
+            s_low = (status_txt or "").lower()
+            is_done = bool(p and Path(p).exists()) and any(
+                kw in s_low for kw in ("done", "complete", "ready", "rendered", "created", "finished", "auto-mix")
+            )
+            if is_done:
+                return gr.update(value="Open Folder ✓", elem_classes=["us-btn-ready"])
+            return gr.update(value="Open Folder", elem_classes=["us-btn-ghost"])
+
+        t1_report.change(_render_kpi_strip, inputs=[t1_report], outputs=[t1_kpi_html])
+        t1_status.change(_update_open_folder_btn, inputs=[t1_status, active_ustx_state], outputs=[t1_open_btn])
 
         out_browse_btn.click(
             lambda d: _browse_folder_dialog(d, "Select Output Folder", "output_dir"),

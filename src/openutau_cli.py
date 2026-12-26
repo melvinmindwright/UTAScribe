@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -297,65 +298,89 @@ def render_ustx_with_openutau_cli(
     render_ustx = cache_dir / f"{ustx_path.stem}_ds_render.ustx"
     out_wav = ustx_path.parent / f"{ustx_path.stem}_DiffSinger_{safe_singer}.wav"
 
+    # v3.8.6b: If the project path contains non-ASCII characters (e.g. "Bôa", Japanese, accents),
+    # stage OpenUtau.Cli inputs/outputs in a pure-ASCII temp dir so Windows codepages never break CLI paths.
+    use_ascii_stage = not (str(render_ustx).isascii() and str(out_wav).isascii())
+    stage_dir_obj = tempfile.TemporaryDirectory(prefix="utascribe_ds_") if use_ascii_stage else None
     try:
-        prepare_diffsinger_render_ustx(
-            src_ustx=ustx_path,
-            dst_ustx=render_ustx,
-            singer=singer,
-            phonemizer=phonemizer,
+        if stage_dir_obj is not None:
+            stage_root = Path(stage_dir_obj.name)
+            cli_ustx = stage_root / "render_input.ustx"
+            cli_wav = stage_root / f"render_out_{safe_singer}.wav"
+        else:
+            cli_ustx = render_ustx
+            cli_wav = out_wav
+
+        try:
+            prepare_diffsinger_render_ustx(
+                src_ustx=ustx_path,
+                dst_ustx=cli_ustx,
+                singer=singer,
+                phonemizer=phonemizer,
+                pitch_mode=pitch_mode,
+            )
+            if use_ascii_stage:
+                try:
+                    shutil.copy2(cli_ustx, render_ustx)
+                except Exception:
+                    pass
+        except Exception as exc:
+            return DiffSingerRenderResult(ok=False, error=f"Failed to prepare render .ustx: {exc}")
+
+        cmd = build_render_command(
+            cli_exe=cli_exe,
+            render_ustx=cli_ustx,
+            out_wav=cli_wav,
             pitch_mode=pitch_mode,
+            steps=steps,
+            steps_variance=steps_variance,
+            steps_pitch=steps_pitch,
         )
-    except Exception as exc:
-        return DiffSingerRenderResult(ok=False, error=f"Failed to prepare render .ustx: {exc}")
+        cmd_str = " ".join(f'"{c}"' if " " in c else c for c in cmd)
 
-    cmd = build_render_command(
-        cli_exe=cli_exe,
-        render_ustx=render_ustx,
-        out_wav=out_wav,
-        pitch_mode=pitch_mode,
-        steps=steps,
-        steps_variance=steps_variance,
-        steps_pitch=steps_pitch,
-    )
-    cmd_str = " ".join(f'"{c}"' if " " in c else c for c in cmd)
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(cli_exe.parent),
+                timeout=int(timeout_sec),
+                **_subprocess_kwargs(),
+            )
+        except subprocess.TimeoutExpired:
+            return DiffSingerRenderResult(
+                ok=False,
+                command=cmd_str,
+                elapsed_sec=time.perf_counter() - t0,
+                error=f"OpenUtau.Cli render timed out after {timeout_sec}s.",
+            )
+        except Exception as exc:
+            return DiffSingerRenderResult(
+                ok=False,
+                command=cmd_str,
+                elapsed_sec=time.perf_counter() - t0,
+                error=f"Failed to launch OpenUtau.Cli: {exc}",
+            )
 
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(cli_exe.parent),
-            timeout=int(timeout_sec),
-            **_subprocess_kwargs(),
+        elapsed = time.perf_counter() - t0
+        combined_log = "\n".join(
+            s for s in ((proc.stdout or "").strip(), (proc.stderr or "").strip()) if s
         )
-    except subprocess.TimeoutExpired:
-        return DiffSingerRenderResult(
-            ok=False,
-            command=cmd_str,
-            elapsed_sec=time.perf_counter() - t0,
-            error=f"OpenUtau.Cli render timed out after {timeout_sec}s.",
-        )
-    except Exception as exc:
-        return DiffSingerRenderResult(
-            ok=False,
-            command=cmd_str,
-            elapsed_sec=time.perf_counter() - t0,
-            error=f"Failed to launch OpenUtau.Cli: {exc}",
-        )
+        log_tail = "\n".join(combined_log.splitlines()[-12:])
 
-    elapsed = time.perf_counter() - t0
-    combined_log = "\n".join(
-        s for s in ((proc.stdout or "").strip(), (proc.stderr or "").strip()) if s
-    )
-    log_tail = "\n".join(combined_log.splitlines()[-12:])
+        if proc.returncode != 0 or not cli_wav.exists() or cli_wav.stat().st_size < 1024:
+            return DiffSingerRenderResult(
+                ok=False,
+                render_ustx_path=render_ustx,
+                command=cmd_str,
+                elapsed_sec=elapsed,
+                log_tail=log_tail,
+                error=f"OpenUtau.Cli exited with code {proc.returncode}. {log_tail[-300:] if log_tail else ''}".strip(),
+            )
 
-    if proc.returncode != 0 or not out_wav.exists() or out_wav.stat().st_size < 1024:
-        return DiffSingerRenderResult(
-            ok=False,
-            render_ustx_path=render_ustx,
-            command=cmd_str,
-            elapsed_sec=elapsed,
-            log_tail=log_tail,
-            error=f"OpenUtau.Cli exited with code {proc.returncode}. {log_tail[-300:] if log_tail else ''}".strip(),
-        )
+        if use_ascii_stage:
+            shutil.copy2(cli_wav, out_wav)
+    finally:
+        if stage_dir_obj is not None:
+            stage_dir_obj.cleanup()
 
     return DiffSingerRenderResult(
         ok=True,

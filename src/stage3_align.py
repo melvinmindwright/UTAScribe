@@ -640,7 +640,12 @@ def _fix_orphan_line_start_words(
 
         gap_prev = cur_aw.start_sec - prev_aw.end_sec
         gap_next = next_aw.start_sec - cur_aw.end_sec
-        if gap_prev > 0.18 or gap_next < 0.45:
+        glued_to_prev = (gap_prev <= 0.18 and gap_next >= 0.45)
+        stranded_in_solo = (
+            (cur_aw.confidence < 0.05 and gap_next >= 0.80)
+            or (cur_aw.confidence < 0.12 and gap_next >= 1.50)
+        )
+        if not (glued_to_prev or stranded_in_solo):
             continue
 
         # Look for an unaligned singing note immediately preceding next_aw
@@ -971,15 +976,24 @@ def _fix_sliver_and_syllable_glitches(
             nxt_ms = (nxt.end_sec - nxt.start_sec) * 1000.0
             cur_ms = (cur.end_sec - cur.start_sec) * 1000.0
             gap_to_nxt_ms = (nxt.start_sec - cur.end_sec) * 1000.0
+            prev_ms = (prev.end_sec - prev.start_sec) * 1000.0
+            prev_syl = word_syllables.get(prev.word_index, 1)
+            tone_diff = abs(cur.tone - prev.tone)
+            # Case 1 (v3.8.7 widened): Pinched next word (< 130 ms) preceded by a stolen '+~' on nxt's exact pitch
+            is_pinched_stolen = (nxt_ms < 130.0 and cur_ms <= 260.0 and tone_diff >= 1)
+            # Case 2 (v3.8.6): >= 3-semitone jump from short 1-syl word onto nxt's exact pitch ("am -> falling")
+            is_jump_stolen = (prev_syl <= 1 and prev_ms <= 450.0 and cur_ms <= 450.0 and tone_diff >= 3)
+            # Case 3 (v3.8.7): >= 2-semitone step from short 1-syl word where stolen '+~' is longer than nxt ("that -> i")
+            is_step_stolen = (prev_syl <= 1 and prev_ms <= 350.0 and cur_ms <= 380.0 and tone_diff >= 2 and cur_ms > nxt_ms)
+            # Case 4 (v3.8.7): Big >= 4-semitone leap on a held phrase tail directly into a pinched next word ("breathe -> i")
+            is_leap_stolen = (tone_diff >= 4 and cur_ms <= 650.0 and nxt_ms <= 180.0)
             if (
                 nxt.word_index >= 0
                 and nxt.word_index != cur.word_index
                 and nxt.lyric not in ("+", "+~")
-                and nxt_ms < 95.0
-                and cur_ms <= 180.0
-                and -15.0 <= gap_to_nxt_ms <= 40.0
+                and -15.0 <= gap_to_nxt_ms <= 45.0
                 and cur.tone == nxt.tone
-                and cur.tone != prev.tone
+                and (is_pinched_stolen or is_jump_stolen or is_step_stolen or is_leap_stolen)
             ):
                 # Merge cur into nxt (giving nxt its stolen onset!)
                 merged_end_tick = max(cur.position_tick + cur.duration_tick, nxt.position_tick + nxt.duration_tick)
@@ -2013,6 +2027,99 @@ def cross_reference_lyrics_and_notes(
         cleaned, word_syllables, time_axis, cfg, phoneme_aligned_words=phoneme_aligned_words
     )
 
+    # v3.8.6: Trim phantom instrumental/reverb tail notes on held '+~' continuations (> 1.5s)
+    # using real voiced loudness & F0 confidence from pitch_track (prevents 5-20s guitar-solo bleed tails).
+    if (
+        cleaned
+        and pitch_track is not None
+        and getattr(pitch_track, "timestamps", None) is not None
+        and pitch_track.timestamps.size > 0
+    ):
+        ts_t = pitch_track.timestamps
+        cf_t = pitch_track.confidence
+        db_t = pitch_track.loudness_db
+        global_voiced_db = db_t[cf_t >= 0.35]
+        ref_db = float(np.percentile(global_voiced_db, 85)) if global_voiced_db.size > 10 else -20.0
+        tail_db_floor = ref_db - 28.0
+        trimmed_cleaned: List[AlignedNote] = []
+        trimmed_tails = 0
+        for idx_t, n in enumerate(cleaned):
+            dur_s = n.end_sec - n.start_sec
+            if dur_s <= 1.50:
+                trimmed_cleaned.append(n)
+                continue
+            mask = (ts_t >= n.start_sec) & (ts_t <= n.end_sec)
+            if not np.any(mask):
+                if n.lyric == "+~" and dur_s > 3.5:
+                    trimmed_tails += 1
+                    continue
+                trimmed_cleaned.append(n)
+                continue
+            seg_ts = ts_t[mask]
+            seg_active = (cf_t[mask] >= 0.30) & (db_t[mask] >= tail_db_floor)
+            active_ratio = float(np.mean(seg_active))
+            if n.lyric == "+~" and active_ratio < 0.15:
+                # Almost entirely unvoiced/silent instrumental bleed -> drop phantom '+~' tail
+                trimmed_tails += 1
+                continue
+            # Walk forward from start and stop at the first sustained unvoiced gap >= 0.45s
+            last_voiced_t = n.start_sec
+            unvoiced_run_start = None
+            cut_t = None
+            for t_val, is_act in zip(seg_ts, seg_active):
+                if is_act:
+                    last_voiced_t = float(t_val)
+                    unvoiced_run_start = None
+                else:
+                    if unvoiced_run_start is None:
+                        unvoiced_run_start = float(t_val)
+                    elif (float(t_val) - unvoiced_run_start) >= 0.45 and (last_voiced_t - n.start_sec) >= 0.15:
+                        cut_t = last_voiced_t + 0.12
+                        break
+            if cut_t is None and np.any(seg_active):
+                last_act = float(seg_ts[seg_active][-1])
+                if (n.end_sec - last_act) >= 0.45:
+                    cut_t = last_act + 0.12
+            if cut_t is not None and cut_t < n.end_sec - 0.25:
+                new_end_s = max(n.start_sec + 0.12, min(n.end_sec, cut_t))
+                new_end_tick = max(
+                    n.position_tick + _effective_min_ticks(time_axis, n.position_tick, cfg),
+                    time_axis.sec_to_tick(new_end_s),
+                )
+                n.end_sec = new_end_s
+                n.duration_tick = new_end_tick - n.position_tick
+                trimmed_tails += 1
+            trimmed_cleaned.append(n)
+        cleaned = trimmed_cleaned
+        if trimmed_tails > 0:
+            print(f"          [Stage 3B] Trimmed {trimmed_tails} phantom/bleed held-note tail(s).")
+
+    # v3.8.7b: Final orphan-continuation guard — never leave a floating '+' or '+~' after a gap
+    # (e.g., if a preceding long '+~' tail was trimmed or dropped), because OpenUtau.Cli's
+    # DiffSingerEnglishPhonemizer rejects any unattached '+~' as an unrecognized phoneme.
+    if cleaned:
+        final_notes: List[AlignedNote] = []
+        dropped_orphans = 0
+        for n in cleaned:
+            if n.lyric in ("+", "+~"):
+                if not final_notes:
+                    dropped_orphans += 1
+                    continue
+                prev_end = final_notes[-1].position_tick + final_notes[-1].duration_tick
+                if n.position_tick > prev_end:
+                    gap_ticks = n.position_tick - prev_end
+                    max_snap = time_axis.ms_to_ticks(40.0, at_tick=final_notes[-1].position_tick)
+                    if gap_ticks <= max_snap:
+                        final_notes[-1].duration_tick = n.position_tick - final_notes[-1].position_tick
+                        final_notes[-1].end_sec = max(final_notes[-1].end_sec, n.start_sec)
+                    else:
+                        dropped_orphans += 1
+                        continue
+            final_notes.append(n)
+        if dropped_orphans > 0:
+            print(f"          [Stage 3B] Dropped {dropped_orphans} orphaned continuation note(s).")
+        cleaned = final_notes
+
     # v3.6.4: Phrase-initial acoustic attack recovery (fixes late soft vowel starts like 'I', 'our' after rests)
     if (
         cleaned
@@ -2070,5 +2177,50 @@ def cross_reference_lyrics_and_notes(
                     note.start_sec = time_axis.tick_to_sec(new_tick)
     cleaned = _clamp_short_note_pitch_spikes(cleaned, cfg)
     cleaned = _bridge_legato_gaps(cleaned, time_axis, cfg)
+
+    # v3.8.8: Lyric / backing-ad-lib pileup sanity check — flag clusters of >= 3 tightly packed,
+    # low-confidence words (where forced alignment crammed inaudible backing vocals/ad-libs into
+    # the start of the next real phrase) without silently deleting user lyrics.
+    word_notes = [n for n in cleaned if n.lyric not in ("+", "+~")]
+    pileup_clusters = 0
+    wi = 0
+    while wi + 2 < len(word_notes):
+        run = [word_notes[wi]]
+        wj = wi + 1
+        while wj < len(word_notes):
+            gap_ms = (word_notes[wj].start_sec - run[-1].end_sec) * 1000.0
+            dur_ms = (word_notes[wj].end_sec - word_notes[wj].start_sec) * 1000.0
+            if gap_ms <= 60.0 and dur_ms <= 200.0:
+                run.append(word_notes[wj])
+                wj += 1
+            else:
+                break
+        if len(run) >= 3:
+            durs = [(n.end_sec - n.start_sec) * 1000.0 for n in run]
+            confs = [float(n.confidence) for n in run]
+            cramped_cnt = sum(1 for d in durs if d <= 115.0)
+            avg_dur = sum(durs) / len(durs)
+            avg_conf = sum(confs) / len(confs)
+            min_conf = min(confs)
+            if cramped_cnt >= 2 and avg_dur <= 145.0 and min_conf < 0.12 and avg_conf < 0.25:
+                bar, beat = time_axis.tick_to_bar_beat(run[0].position_tick)
+                snippet = " ".join(n.lyric for n in run[:6])
+                flags.append(
+                    AlignmentFlag(
+                        bar=bar,
+                        beat=beat,
+                        time_sec=round(run[0].start_sec, 3),
+                        word=snippet,
+                        confidence=round(avg_conf, 3),
+                        reason="lyric_pileup_possible_backing_adlib (remove inaudible ad-libs from lyrics if rushed)",
+                    )
+                )
+                pileup_clusters += 1
+                wi = wj
+                continue
+        wi += 1
+    if pileup_clusters > 0:
+        print(f"          [Stage 3B] Flagged {pileup_clusters} possible lyric/ad-lib pileup cluster(s).")
+
     flags.sort(key=lambda f: f.time_sec)
     return cleaned, flags
