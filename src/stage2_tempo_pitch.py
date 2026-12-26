@@ -274,7 +274,7 @@ def _extract_raw_f0_fcpe(
     sr: int,
     cfg: PipelineConfig,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Run Fast Context-based Pitch Estimator (torchfcpe) on RTX 4090 CUDA (cached)."""
+    """Run Fast Context-based Pitch Estimator (torchfcpe) on GPU/CUDA (cached)."""
     import torch
     from torchfcpe import spawn_bundled_infer_model
 

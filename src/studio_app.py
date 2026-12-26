@@ -1,4 +1,4 @@
-"""UTAScribe Studio v3.5.0 — Streamlined 2-Tab Local RTX 4090 Workbench.
+"""UTAScribe Studio v3.5.0 — Streamlined 2-Tab Local GPU Workbench.
 
 Tab 1 (Studio): Drop Song -> Lyrics -> Run UTAScribe -> Listen in Browser (OpenUtau-Chiaki
     DiffSinger + Auto-Mix + Acoustic QA Diff) + Quiet Final Exports (.ustx, .ust, .svp).
@@ -70,6 +70,22 @@ VIBRATO_BLEND_MAP = {
     "Keep AI / Preset Vibrato": "ai",
     "Linear Blend (Legacy)": "linear",
 }
+
+
+
+def _detect_compute_device() -> Tuple[bool, str]:
+    """Detect whether PyTorch CUDA GPU acceleration is active and return (is_gpu, label)."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            name = torch.cuda.get_device_name(0)
+            vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024.0 ** 3)
+            cuda_ver = getattr(torch.version, "cuda", None) or "CUDA"
+            return True, f"GPU: {name} ({vram_gb:.1f} GB VRAM · CUDA {cuda_ver})"
+    except Exception:
+        pass
+    return False, "CPU Mode — No CUDA GPU detected (slower)"
 
 
 def _load_state() -> dict:
@@ -913,11 +929,22 @@ def build_ui() -> gr.Blocks:
         else "OpenUtau-Chiaki not installed yet — install from chiaki.ch/en/character/chiaki for 1-click browser renders"
     )
 
+    is_gpu, hw_label = _detect_compute_device()
+    print(f"[UTAScribe Studio v{UTASCRIBE_VERSION}] Compute device: {hw_label}")
+    hw_bg = "#064e3b" if is_gpu else "#78350f"
+    hw_border = "#10b981" if is_gpu else "#f59e0b"
+    hw_dot = "#34d399" if is_gpu else "#fbbf24"
+    hw_safe = html.escape(hw_label)
+
     with gr.Blocks(title=f"UTAScribe Studio v{UTASCRIBE_VERSION}") as demo:
         with gr.Row():
             gr.Markdown(f"# UTAScribe Studio v{UTASCRIBE_VERSION}")
             gr.HTML(
-                '<div style="text-align:right;padding-top:8px;">'
+                '<div style="display:flex;justify-content:flex-end;align-items:center;gap:8px;padding-top:8px;flex-wrap:wrap;">'
+                f'<span style="display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;'
+                f'border:1px solid {hw_border};background:{hw_bg};color:#fff;font-size:12px;font-weight:500;">'
+                f'<span style="width:7px;height:7px;border-radius:50%;background:{hw_dot};display:inline-block;"></span>'
+                f'{hw_safe}</span>'
                 '<button onclick="if(\'Notification\' in window){Notification.requestPermission();this.innerText=\'Alerts On\';}" '
                 'style="padding:5px 11px;border-radius:8px;border:1px solid #3b82f6;background:#1e3a8a;color:#fff;cursor:pointer;font-size:12px;">'
                 'Desktop Alerts</button></div>'

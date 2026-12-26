@@ -1,4 +1,4 @@
-"""CLI entrypoint for UTAScribe v3.0 (RTX 4090 Next-Gen Acoustic & Hybrid Expression Engine)."""
+"""CLI entrypoint for UTAScribe v3.0 (Local GPU Acoustic & Hybrid Expression Engine)."""
 from __future__ import annotations
 
 import argparse
@@ -98,7 +98,7 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
     align_wav = stems.lead_align_wav if (stems.lead_align_wav and stems.lead_align_wav.exists()) else stems.lead_dry_wav
     lyric_aligner_used = "mms_wav2vec2"
     lyric_aligner_fallback_reason = None
-    rough_words = run_mms_forced_alignment(align_wav, words, cfg)
+    rough_words = run_mms_forced_alignment(align_wav, words, cfg, raw_notes=raw_notes, pitch_track=pitch_track)
     aligned_words = rough_words
     if getattr(cfg, "lyric_aligner", "hubertfa") == "hubertfa" and rough_words:
         try:
@@ -217,7 +217,7 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="UTAScribe v3.0: Local RTX 4090 Song + Lyrics -> OpenUTAU (.ustx) & SynthV Studio 2 (.svp)"
+        description="UTAScribe v3.0: Local GPU Song + Lyrics -> OpenUTAU (.ustx) & SynthV Studio 2 (.svp)"
     )
     parser.add_argument("song", type=Path, help="Input song (.mp3, .wav, .flac, .m4a)")
     parser.add_argument("lyrics", type=Path, help="Plain English lyrics (.txt)")

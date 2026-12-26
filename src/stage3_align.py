@@ -49,12 +49,382 @@ class AlignmentFlag:
     reason: str
 
 
+def _apply_gentle_local_agc(
+    mono: np.ndarray,
+    sr: int,
+    target_db: float = -16.0,
+    noise_floor_db: float = -52.0,
+    max_gain_db: float = 16.0,
+    win_sec: float = 1.5,
+) -> Tuple[np.ndarray, bool]:
+    """v3.8.3: Smooth slow-windowed local RMS leveling for MMS_FA.
+
+    Gently boosts quiet/whispered vocal passages (e.g. a soft or whispered final chorus)
+    toward target_db so wav2vec2 hears them clearly alongside loud belted choruses, without
+    muting bridges or distorting global waveform variance.
+    """
+    n_samples = int(mono.size)
+    if n_samples < 256:
+        return mono, False
+
+    out = mono.astype(np.float32, copy=True)
+    hop = max(1, int(round(0.050 * sr)))  # 50 ms frames
+    n_frames = max(1, int(np.ceil(n_samples / float(hop))))
+    padded_len = n_frames * hop
+    sq = np.zeros(padded_len, dtype=np.float64)
+    sq[:n_samples] = out.astype(np.float64) ** 2
+    frame_ms = sq.reshape(n_frames, hop).mean(axis=1)
+
+    # Sliding window RMS (~1.5s)
+    k = max(3, int(round(win_sec / 0.050)))
+    kernel = np.ones(k, dtype=np.float64) / float(k)
+    smooth_rms = np.sqrt(np.convolve(frame_ms, kernel, mode="same") + 1e-12)
+    rms_db = 20.0 * np.log10(smooth_rms + 1e-12)
+
+    # Compute smooth per-frame gain (only boost active passages above noise_floor_db)
+    gain_db = np.zeros(n_frames, dtype=np.float64)
+    active = rms_db > noise_floor_db
+    if not np.any(active):
+        return out, False
+
+    needed = np.clip(target_db - rms_db, 0.0, max_gain_db)
+    # Soft ramp between noise_floor_db (-52) and -44 dBFS so noise floor is never pumped
+    ramp = np.clip((rms_db - noise_floor_db) / 8.0, 0.0, 1.0)
+    gain_db = needed * ramp
+    # Smooth gain curve (~0.5s) to avoid pumping artifacts
+    gk = max(3, int(round(0.50 / 0.050)))
+    gain_db = np.convolve(gain_db, np.ones(gk, dtype=np.float64) / float(gk), mode="same")
+
+    max_applied = float(np.max(gain_db))
+    if max_applied < 1.5:
+        return out, False
+
+    gain_lin = (10.0 ** (gain_db / 20.0)).astype(np.float32)
+    sample_idx = np.linspace(0.0, float(n_frames - 1), n_samples, dtype=np.float32)
+    sample_gain = np.interp(sample_idx, np.arange(n_frames, dtype=np.float32), gain_lin).astype(np.float32)
+    out *= sample_gain
+    # Soft peak safety limiter at 0.95
+    peak = float(np.max(np.abs(out)))
+    if peak > 0.95:
+        out *= 0.95 / peak
+    return out, True
+
+
+@dataclass(frozen=True)
+class _VocalIsland:
+    start_sec: float
+    end_sec: float
+    voiced_sec: float
+    note_count: int
+
+
+def _cluster_vocal_islands(
+    raw_notes: List[RawNote] | None,
+    max_gap_sec: float = 2.5,
+    min_island_dur: float = 1.5,
+    mono: np.ndarray | None = None,
+    sr: int = 16000,
+) -> List[_VocalIsland]:
+    """Group singing notes into contiguous vocal islands separated by instrumental gaps.
+
+    v3.8.3: Also scans the vocal stem's RMS envelope for quiet/whispered vocal islands
+    (>= 4.0s above -48 dBFS) that have 0 pitch notes, so whispered choruses/outros are
+    still discovered as distinct vocal islands.
+    """
+    islands: List[_VocalIsland] = []
+    if raw_notes:
+        sorted_notes = sorted(raw_notes, key=lambda n: n.start_sec)
+        groups: List[List[RawNote]] = [[sorted_notes[0]]]
+        for note in sorted_notes[1:]:
+            if note.start_sec - groups[-1][-1].end_sec <= max_gap_sec:
+                groups[-1].append(note)
+            else:
+                groups.append([note])
+
+        for g in groups:
+            s0 = g[0].start_sec
+            s1 = max(n.end_sec for n in g)
+            voiced = sum(max(0.0, n.end_sec - n.start_sec) for n in g)
+            if (s1 - s0) >= min_island_dur or len(g) >= 3:
+                islands.append(_VocalIsland(start_sec=s0, end_sec=s1, voiced_sec=voiced, note_count=len(g)))
+
+    # Supplement with whispered/unvoiced vocal islands from waveform energy
+    if mono is not None and mono.size >= sr:
+        hop = max(1, int(round(0.100 * sr)))  # 100 ms frames
+        n_frames = mono.size // hop
+        if n_frames > 0:
+            frames = mono[: n_frames * hop].reshape(n_frames, hop)
+            rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1) + 1e-12)
+            rms_db = 20.0 * np.log10(rms + 1e-12)
+            active = rms_db > -48.0
+            # Bridge pauses <= max_gap_sec
+            max_gap_f = int(round(max_gap_sec / 0.100))
+            segs: List[Tuple[int, int]] = []
+            i = 0
+            while i < n_frames:
+                if not active[i]:
+                    i += 1
+                    continue
+                j = i
+                while j < n_frames and active[j]:
+                    j += 1
+                if segs and (i - segs[-1][1]) <= max_gap_f:
+                    segs[-1] = (segs[-1][0], j)
+                else:
+                    segs.append((i, j))
+                i = j
+            for f0, f1 in segs:
+                s0 = f0 * 0.100
+                s1 = f1 * 0.100
+                active_sec = float(np.sum(active[f0:f1])) * 0.100
+                if active_sec < 4.0:
+                    continue
+                # Only add if this segment doesn't overlap any existing note-based island
+                overlaps = any(
+                    min(s1, isl.end_sec + 1.0) - max(s0, isl.start_sec - 1.0) > 0.0
+                    for isl in islands
+                )
+                if not overlaps:
+                    islands.append(
+                        _VocalIsland(
+                            start_sec=s0,
+                            end_sec=s1,
+                            voiced_sec=active_sec,
+                            note_count=max(4, int(active_sec * 1.5)),
+                        )
+                    )
+            islands.sort(key=lambda isl: isl.start_sec)
+
+    return islands
+
+
+def _detect_alignment_collapse(
+    aligned_words: List[AlignedWord],
+    vocal_islands: List[_VocalIsland],
+) -> Tuple[bool, str]:
+    """v3.8.2: Detect severe CTC alignment collapses such as:
+      1. An orphan major vocal island (>= 4.0s of singing notes) left with 0 aligned words.
+      2. A crammed word burst (>= 8 consecutive words at >= 4.2 words/sec & avg conf < 0.12).
+    """
+    if not aligned_words or not vocal_islands:
+        return False, ""
+
+    # Check 1: Orphan major vocal island (especially a missed final chorus after a long bridge)
+    for idx, isl in enumerate(vocal_islands):
+        if isl.voiced_sec < 3.5 and (isl.end_sec - isl.start_sec) < 4.5:
+            continue
+        overlapping = sum(
+            1
+            for aw in aligned_words
+            if min(aw.end_sec, isl.end_sec + 0.5) - max(aw.start_sec, isl.start_sec - 0.5) > 0.0
+        )
+        if overlapping == 0:
+            return (
+                True,
+                f"orphan vocal island #{idx + 1} ({isl.start_sec:.1f}s-{isl.end_sec:.1f}s, {isl.note_count} notes) had 0 aligned words",
+            )
+
+    # Check 2: Crammed low-confidence word burst
+    win = 8
+    if len(aligned_words) >= win:
+        for i in range(0, len(aligned_words) - win + 1):
+            chunk = aligned_words[i : i + win]
+            span = max(0.05, chunk[-1].end_sec - chunk[0].start_sec)
+            wps = float(win) / span
+            avg_conf = sum(aw.confidence for aw in chunk) / float(win)
+            if wps >= 4.2 and avg_conf < 0.12:
+                return (
+                    True,
+                    f"crammed low-conf burst ({win} words in {span:.2f}s = {wps:.1f} w/s, conf={avg_conf:.3f} at {chunk[0].start_sec:.1f}s)",
+                )
+
+    return False, ""
+
+
+def _split_words_into_stanzas(words: List[LyricWord], target_groups: int) -> List[List[LyricWord]]:
+    """Group words by stanza_index; if lyrics had no blank lines, group by line_index."""
+    by_stanza: Dict[int, List[LyricWord]] = {}
+    for w in words:
+        by_stanza.setdefault(getattr(w, "stanza_index", 0), []).append(w)
+    stanzas = [by_stanza[k] for k in sorted(by_stanza.keys()) if by_stanza[k]]
+    if len(stanzas) >= 2:
+        return stanzas
+
+    # No blank lines in lyrics: fall back to line groups so DP can still split across bridges
+    by_line: Dict[int, List[LyricWord]] = {}
+    for w in words:
+        by_line.setdefault(getattr(w, "line_index", 0), []).append(w)
+    lines = [by_line[k] for k in sorted(by_line.keys()) if by_line[k]]
+    if len(lines) >= max(2, target_groups):
+        return lines
+    return stanzas
+
+
+def _match_stanzas_to_islands_dp(
+    stanzas: List[List[LyricWord]],
+    islands: List[_VocalIsland],
+) -> List[Tuple[_VocalIsland, List[LyricWord]]]:
+    """Monotone DP assigning contiguous stanza groups to vocal islands by syllable-rate fit.
+
+    Handles both S >= M (e.g. Verse + Chorus sharing one island) and M > S (skipping short
+    ad-lib or instrumental-bleed islands) while strongly penalizing empty major singing islands.
+    """
+    S = len(stanzas)
+    M = len(islands)
+    if S == 0 or M == 0:
+        return []
+
+    stanza_syls = [sum(max(1, w.syllables) for w in st) for st in stanzas]
+    prefix_syls = [0]
+    for c in stanza_syls:
+        prefix_syls.append(prefix_syls[-1] + c)
+
+    total_syls = max(1, prefix_syls[-1])
+    total_island_dur = sum(max(0.5, isl.end_sec - isl.start_sec) for isl in islands)
+    # Target natural singing rate for this song (clamped to realistic 1.0..4.5 syl/s)
+    target_rate = max(1.0, min(4.5, float(total_syls) / max(1.0, total_island_dur)))
+
+    INF = 1e18
+    # dp[i][j] = min cost to assign first i stanzas across first j islands
+    dp = [[INF] * (M + 1) for _ in range(S + 1)]
+    parent: Dict[Tuple[int, int], Tuple[int, int]] = {}
+    dp[0][0] = 0.0
+
+    for j in range(1, M + 1):
+        isl = islands[j - 1]
+        isl_dur = max(0.5, isl.end_sec - isl.start_sec)
+        # Penalty for leaving island j-1 completely unused (tiny for short ad-lib, huge for a chorus)
+        skip_cost = 1.8 * isl.voiced_sec + (12.0 if isl.voiced_sec >= 5.0 else 0.0)
+
+        for i in range(0, S + 1):
+            # Option 1: skip island j-1 (0 stanzas assigned to it)
+            if dp[i][j - 1] + skip_cost < dp[i][j]:
+                dp[i][j] = dp[i][j - 1] + skip_cost
+                parent[(i, j)] = (i, j - 1)
+
+            # Option 2: assign stanzas [p .. i) to island j-1
+            for p in range(0, i):
+                if dp[p][j - 1] >= INF * 0.5:
+                    continue
+                syls = prefix_syls[i] - prefix_syls[p]
+                rate = float(syls) / isl_dur
+                # Symmetric log-ratio cost around target_rate + strong cramming penalty (> 5.0 syl/s)
+                ratio = max(rate, 0.05) / target_rate
+                rate_cost = abs(float(np.log(ratio))) * (4.0 + 0.15 * isl_dur)
+                if rate > 5.0:
+                    rate_cost += (rate - 5.0) * 6.0
+                if rate < 0.45:
+                    rate_cost += (0.45 - rate) * 10.0
+                cand = dp[p][j - 1] + rate_cost
+                if cand < dp[i][j]:
+                    dp[i][j] = cand
+                    parent[(i, j)] = (p, j - 1)
+
+    if dp[S][M] >= INF * 0.5:
+        return []
+
+    # Backtrack assignments
+    assignments: List[Tuple[_VocalIsland, List[LyricWord]]] = []
+    ci, cj = S, M
+    while cj > 0:
+        pi, pj = parent[(ci, cj)]
+        if pi < ci:
+            grp: List[LyricWord] = []
+            for k in range(pi, ci):
+                grp.extend(stanzas[k])
+            assignments.append((islands[cj - 1], grp))
+        ci, cj = pi, pj
+    assignments.reverse()
+    return assignments
+
+
+def _realign_by_vocal_islands(
+    emissions_2d,
+    sec_per_frame: float,
+    words: List[LyricWord],
+    tokenizer,
+    aligner,
+    vocal_islands: List[_VocalIsland],
+) -> List[AlignedWord]:
+    """v3.8.2: Re-align lyrics per vocal island by slicing the already-computed GPU emissions."""
+    stanzas = _split_words_into_stanzas(words, len(vocal_islands))
+    assignments = _match_stanzas_to_islands_dp(stanzas, vocal_islands)
+    if not assignments:
+        return []
+
+    num_frames = int(emissions_2d.shape[0])
+    recovered: List[AlignedWord] = []
+    for idx, (isl, grp_words) in enumerate(assignments):
+        prev_end = assignments[idx - 1][0].end_sec if idx > 0 else 0.0
+        next_start = assignments[idx + 1][0].start_sec if (idx + 1) < len(assignments) else num_frames * sec_per_frame
+        win_start = max(prev_end, isl.start_sec - 0.60)
+        win_end = min(next_start, isl.end_sec + 0.60)
+        f0 = max(0, int(np.floor(win_start / sec_per_frame)))
+        f1 = min(num_frames, int(np.ceil(win_end / sec_per_frame)))
+        sub_tokens = tokenizer([w.align_token for w in grp_words])
+        min_needed_frames = sum(len(t) for t in sub_tokens) + len(sub_tokens) + 4
+        if (f1 - f0) <= min_needed_frames:
+            return []
+
+        sub_spans = aligner(emissions_2d[f0:f1], sub_tokens)
+        for word_obj, spans in zip(grp_words, sub_spans):
+            if not spans:
+                continue
+            start_sec = (spans[0].start + f0) * sec_per_frame
+            end_sec = (spans[-1].end + f0) * sec_per_frame
+            total_frames = sum(max(1, s.end - s.start) for s in spans)
+            avg_score = sum(s.score * max(1, s.end - s.start) for s in spans) / float(total_frames)
+            recovered.append(
+                AlignedWord(
+                    word=word_obj,
+                    start_sec=float(start_sec),
+                    end_sec=float(end_sec),
+                    confidence=float(avg_score),
+                )
+            )
+    return recovered
+
+
+def _spans_to_aligned_words(
+    words: List[LyricWord],
+    token_spans,
+    sec_per_frame: float,
+) -> List[AlignedWord]:
+    aligned: List[AlignedWord] = []
+    for word_obj, spans in zip(words, token_spans):
+        if not spans:
+            continue
+        start_sec = spans[0].start * sec_per_frame
+        end_sec = spans[-1].end * sec_per_frame
+        total_frames = sum(max(1, s.end - s.start) for s in spans)
+        avg_score = sum(s.score * max(1, s.end - s.start) for s in spans) / float(total_frames)
+        aligned.append(
+            AlignedWord(
+                word=word_obj,
+                start_sec=float(start_sec),
+                end_sec=float(end_sec),
+                confidence=float(avg_score),
+            )
+        )
+    return aligned
+
+
 def run_mms_forced_alignment(
     lead_vocal_wav: Path,
     words: List[LyricWord],
     cfg: PipelineConfig,
+    raw_notes: List[RawNote] | None = None,
+    pitch_track=None,
 ) -> List[AlignedWord]:
-    """Align English words directly against the lead vocal stem on RTX 4090."""
+    """Align English words directly against the lead vocal stem on GPU/CUDA.
+
+    v3.8.2 upgrades:
+      1. Vocal-activity bridge muting: silences long non-vocal instrumental bridges (>= 1.5s)
+         using Stage 2 singing notes & F0 so MMS_FA glides cleanly across solos/bridges.
+      2. Automatic collapse & orphan-island recovery: if CTC still leaves a major singing
+         island empty or crams words at impossible speed, re-aligns stanzas across vocal
+         islands using the already-computed GPU emissions tensor.
+    """
     if not words:
         return []
 
@@ -71,7 +441,11 @@ def run_mms_forced_alignment(
 
     audio_np, sr = sf.read(str(lead_vocal_wav), dtype="float32", always_2d=True)
     mono = audio_np.mean(axis=1)
-    waveform = torch.from_numpy(mono).unsqueeze(0)  # [1, T]
+    mono_clean, agc_applied = _apply_gentle_local_agc(mono, sr)
+    if agc_applied:
+        print("          Whisper-aware local AGC leveled quiet vocal passages before alignment.")
+
+    waveform = torch.from_numpy(mono_clean).unsqueeze(0)  # [1, T]
     if sr != target_sr:
         waveform = torchaudio.functional.resample(waveform, sr, target_sr)
 
@@ -91,23 +465,30 @@ def run_mms_forced_alignment(
     audio_duration = waveform.shape[1] / float(target_sr)
     sec_per_frame = audio_duration / float(num_frames)
 
-    aligned: List[AlignedWord] = []
-    for word_obj, spans in zip(words, token_spans):
-        if not spans:
-            continue
-        start_sec = spans[0].start * sec_per_frame
-        end_sec = spans[-1].end * sec_per_frame
-        # Weighted average frame confidence across the word's characters
-        total_frames = sum(max(1, s.end - s.start) for s in spans)
-        avg_score = sum(s.score * max(1, s.end - s.start) for s in spans) / float(total_frames)
-        aligned.append(
-            AlignedWord(
-                word=word_obj,
-                start_sec=float(start_sec),
-                end_sec=float(end_sec),
-                confidence=float(avg_score),
-            )
-        )
+    aligned = _spans_to_aligned_words(words, token_spans, sec_per_frame)
+
+    # v3.8.2: Self-checking collapse & orphan-island recovery
+    vocal_islands = _cluster_vocal_islands(raw_notes, mono=mono_clean, sr=sr)
+    if len(vocal_islands) >= 2 and aligned:
+        collapsed, reason = _detect_alignment_collapse(aligned, vocal_islands)
+        if collapsed:
+            print(f"          [Recovery] Detected MMS_FA collapse ({reason}); re-aligning across {len(vocal_islands)} vocal islands...")
+            try:
+                recovered = _realign_by_vocal_islands(
+                    emissions[0], sec_per_frame, words, tokenizer, aligner, vocal_islands
+                )
+                if len(recovered) == len(aligned):
+                    still_collapsed, _ = _detect_alignment_collapse(recovered, vocal_islands)
+                    old_conf = sum(a.confidence for a in aligned) / float(len(aligned))
+                    new_conf = sum(a.confidence for a in recovered) / float(len(recovered))
+                    if (not still_collapsed) or (new_conf > old_conf + 0.03):
+                        print(
+                            f"          [Recovery] Vocal-island alignment succeeded "
+                            f"(avg confidence {old_conf:.3f} -> {new_conf:.3f})."
+                        )
+                        aligned = recovered
+            except Exception as exc:
+                print(f"          [Recovery] Vocal-island fallback skipped ({exc}); keeping primary alignment.")
 
     print(f"          Aligned {len(aligned)}/{len(words)} words cleanly.")
     return aligned
@@ -222,6 +603,76 @@ def refine_pcenter_word_onsets(
     return refined, shifted_count
 
 
+def _fix_orphan_line_start_words(
+    aligned_words: List[AlignedWord],
+    raw_notes: List[RawNote],
+) -> List[AlignedWord]:
+    """v3.8.2: Rescue low-confidence line-start words pulled onto the previous line's reverb tail.
+
+    Example: 'subtlety | between ... [1.55s gap] ... the evening' where 'between' (start of line 4)
+    landed at conf=0.025 glued to 'subtlety' instead of right before 'the evening'.
+    """
+    if len(aligned_words) < 3:
+        return list(aligned_words)
+
+    out = list(aligned_words)
+    sorted_notes = sorted(raw_notes, key=lambda n: n.start_sec) if raw_notes else []
+    rescued = 0
+
+    for i in range(1, len(out) - 1):
+        prev_aw = out[i - 1]
+        cur_aw = out[i]
+        next_aw = out[i + 1]
+
+        # Skip phoneme-aligned words (HubertFA)
+        if getattr(cur_aw, "syllable_spans", ()):
+            continue
+
+        prev_line = getattr(prev_aw.word, "line_index", 0)
+        cur_line = getattr(cur_aw.word, "line_index", 0)
+        next_line = getattr(next_aw.word, "line_index", 0)
+
+        # Must be the first word of a new line, followed by another word on the same line
+        if cur_line == prev_line or next_line != cur_line:
+            continue
+        if cur_aw.confidence >= 0.12:
+            continue
+
+        gap_prev = cur_aw.start_sec - prev_aw.end_sec
+        gap_next = next_aw.start_sec - cur_aw.end_sec
+        if gap_prev > 0.18 or gap_next < 0.45:
+            continue
+
+        # Look for an unaligned singing note immediately preceding next_aw
+        target_start = None
+        target_end = None
+        for n in reversed(sorted_notes):
+            if n.end_sec <= next_aw.start_sec + 0.06 and n.start_sec >= cur_aw.end_sec + 0.25:
+                if next_aw.start_sec - n.end_sec <= 0.25:
+                    target_start = n.start_sec
+                    target_end = min(next_aw.start_sec, n.end_sec)
+                    break
+
+        if target_start is None or target_end is None:
+            est_dur = min(0.55, max(0.18, 0.28 * max(1, cur_aw.word.syllables)), gap_next - 0.04)
+            target_end = next_aw.start_sec
+            target_start = max(prev_aw.end_sec + 0.25, target_end - est_dur)
+
+        if target_end - target_start >= 0.10:
+            out[i] = AlignedWord(
+                word=cur_aw.word,
+                start_sec=float(target_start),
+                end_sec=float(target_end),
+                confidence=cur_aw.confidence,
+                syllable_spans=cur_aw.syllable_spans,
+            )
+            rescued += 1
+
+    if rescued > 0:
+        print(f"          [Stage 3B] Orphan line-start snap rescued {rescued} drifted word(s).")
+    return out
+
+
 def _snap_words_to_note_boundaries(
     raw_notes: List[RawNote],
     aligned_words: List[AlignedWord],
@@ -264,7 +715,7 @@ def _snap_words_to_note_boundaries(
             # Must be near the tail of n_cur, immediately before a pitch-change note n_nxt,
             # with aw clearly extending onto n_nxt and prev_aw occupying n_cur.
             if (
-                dist_to_end <= snap_window_sec
+                dist_to_end <= min(snap_window_sec, 0.35 * max(0.0, aw.end_sec - aw.start_sec))
                 and -0.01 <= gap_to_nxt <= 0.05
                 and n_nxt.midi_note != n_cur.midi_note
                 and aw.end_sec >= n_nxt.start_sec + 0.06
@@ -1093,6 +1544,7 @@ def cross_reference_lyrics_and_notes(
       - Stabilizes held vowels against brief 1-2 semitone pitch-flutter splits.
       - Guarantees strict monophonic non-overlapping tick boundaries.
     """
+    aligned_words = _fix_orphan_line_start_words(aligned_words, raw_notes)
     snap_ms = float(getattr(cfg, "game_boundary_snap_ms", 140.0))
     if getattr(cfg, "note_extractor", "heuristic") == "heuristic":
         snap_ms = min(snap_ms, 90.0)
@@ -1375,11 +1827,32 @@ def cross_reference_lyrics_and_notes(
                 cur_s = best_s
                 note_syl_indices.append(cur_s)
 
+        # v3.8.3: For 2-syllable words spanning >= 3 notes where note 0 is a tiny lead-in scoop
+        # (<= 160 ms) into a longer note (>= 250 ms), hold syllable 1 via '+~' across the scoop
+        # and place the 2nd syllable ('+') near the word's duration midpoint (fixes 'nightmare').
+        second_syl_idx = 1
+        if (not use_real_syls) and syllable_budget == 2 and len(notes_for_word) >= 3:
+            d0 = notes_for_word[0].end_sec - notes_for_word[0].start_sec
+            d1 = notes_for_word[1].end_sec - notes_for_word[1].start_sec
+            if d0 <= 0.16 and d1 >= 0.25:
+                word_start = notes_for_word[0].start_sec
+                word_mid = word_start + 0.50 * (notes_for_word[-1].end_sec - word_start)
+                best_k = 2
+                best_dist = float("inf")
+                for k_i in range(2, len(notes_for_word)):
+                    dist = abs(notes_for_word[k_i].start_sec - word_mid)
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_k = k_i
+                second_syl_idx = best_k
+
         for idx, n in enumerate(notes_for_word):
             if idx == 0:
                 lyric_str = aw.word.display
             elif use_real_syls:
                 lyric_str = "+" if note_syl_indices[idx] > note_syl_indices[idx - 1] else "+~"
+            elif syllable_budget == 2 and second_syl_idx > 1:
+                lyric_str = "+" if idx == second_syl_idx else "+~"
             elif idx < syllable_budget:
                 lyric_str = "+"
             else:

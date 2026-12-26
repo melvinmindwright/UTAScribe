@@ -1,4 +1,4 @@
-"""Gestalt Pitch CVAE (RTX 4090) + Built-In Expressive Pitch Style Presets."""
+"""Gestalt Pitch CVAE (GPU/CUDA) + Built-In Expressive Pitch Style Presets."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -201,7 +201,7 @@ def train_gestalt_cvae(
     device_str: str = "cuda",
     progress_cb: Optional[Callable[[int, int, float], None]] = None,
 ) -> dict:
-    """Train a Gestalt Pitch CVAE on mixed UST/USTX phrases on RTX 4090."""
+    """Train a Gestalt Pitch CVAE on mixed UST/USTX phrases on GPU/CUDA."""
     if len(phrases) < 4:
         raise ValueError("Need at least 4 tuned phrases to train a Gestalt Pitch CVAE.")
 

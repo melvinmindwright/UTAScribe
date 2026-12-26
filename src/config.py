@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Dict, Tuple
 
 
-UTASCRIBE_VERSION = "3.8.1"
+UTASCRIBE_VERSION = "3.8.4"
 
 VOICE_RANGE_PRESETS: Dict[str, Tuple[float, float]] = {
     "Low (Bass / Baritone: 60-850 Hz)": (60.0, 850.0),
@@ -113,7 +113,7 @@ class PipelineConfig:
     # Stage 3: Forced Alignment, P-Center Vowel-Onset Snap & Cross-Referencing
     lyric_aligner: str = "mms_fa"      # v3.7.3: "mms_fa" (stable default) | "hubertfa" (experimental, separate _HubertFA project)
     enable_pcenter_snap: bool = True   # v3.0: Snap consonant-initial word starts to acoustic vowel P-center
-    game_boundary_snap_ms: float = 140.0  # v3.6.1: Snap early word starts to GAME pitch-change note boundaries
+    game_boundary_snap_ms: float = 190.0  # v3.6.1: Snap early word starts to GAME pitch-change note boundaries
     pcenter_max_shift_ms: float = 40.0  # Max forward shift from consonant onset to vowel nucleus
     min_note_ticks: int = 30  # Fallback floor (1/16th of a quarter note at 480 PPQ)
     min_note_ms: float = 45.0  # Millisecond-aware minimum note duration (safe across half/double-time BPMs)

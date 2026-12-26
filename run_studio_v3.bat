@@ -8,6 +8,6 @@ if exist "venv3\Scripts\activate.bat" (
     pause
     exit /b 1
 )
-echo Launching UTAScribe Studio v3.8.1-alpha...
+echo Launching UTAScribe Studio...
 python -m src.studio_app
 pause

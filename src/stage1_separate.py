@@ -1,4 +1,4 @@
-"""Stage 1: Vocal Separation, Backing-Vocal Removal, and De-Echo / De-Reverb (RTX 4090)."""
+"""Stage 1: Vocal Separation, Backing-Vocal Removal, and De-Echo / De-Reverb (GPU/CUDA)."""
 from __future__ import annotations
 
 from dataclasses import dataclass

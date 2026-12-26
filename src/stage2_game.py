@@ -171,7 +171,7 @@ def _split_into_vocal_chunks(
     sr: int,
     max_chunk_sec: float = 18.0,
     min_chunk_sec: float = 4.0,
-    silence_db: float = -48.0,
+    silence_db: float = -52.0,
     min_silence_sec: float = 0.20,
     pad_sec: float = 0.22,
 ) -> List[Tuple[int, int]]:
@@ -383,7 +383,12 @@ def _infer_chunk_notes(
     if dur_sec < 0.08:
         return []
 
-    waveform = chunk_audio.astype(np.float32)[None, :]  # [1, L]
+    # v3.8.3: Gently lift quiet/whispered vocal chunks so GAME's encoder can detect soft singing
+    chunk_work = chunk_audio.astype(np.float32, copy=True)
+    chunk_peak = float(np.max(np.abs(chunk_work))) if chunk_work.size > 0 else 0.0
+    if 0.002 < chunk_peak < 0.15:
+        chunk_work *= min(4.0, 0.30 / chunk_peak)
+    waveform = chunk_work[None, :]  # [1, L]
     duration = np.array([dur_sec], dtype=np.float32)    # [1]
 
     # 1. Encoder: waveform -> x_seg, x_est, maskT
@@ -490,7 +495,7 @@ def _game_cache_path(dry_vocal_wav: Path, variant: str, language: str, cache_dir
     base = cache_dir if cache_dir is not None else dry_vocal_wav.parent
     if base is None:
         return None
-    return Path(base) / f"game_notes_{variant}_{language}.json"
+    return Path(base) / f"game_notes_v2_{variant}_{language}.json"
 
 
 def _load_cached_game_notes(cache_path: Optional[Path], dry_vocal_wav: Path) -> Optional[List[RawNote]]:

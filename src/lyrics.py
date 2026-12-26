@@ -97,6 +97,8 @@ class LyricWord:
     display: str      # Plain English written into OpenUTAU note lyric
     align_token: str  # Lowercase a-z + ' token passed to torchaudio MMS_FA
     syllables: int    # Estimated syllable count (used to decide '+' vs '+~')
+    line_index: int = 0    # v3.8.2: 0-based sung lyric line index
+    stanza_index: int = 0  # v3.8.2: 0-based stanza/section index (split on blank lines or [Section] tags)
 
 
 def count_arpabet_syllables(phonemes: List[str]) -> int:
@@ -148,37 +150,60 @@ def estimate_english_syllables(word: str) -> int:
 
 
 def parse_english_lyrics(raw_text: str) -> List[LyricWord]:
-    """Strip non-sung markers and return normalized LyricWord list."""
-    # Remove bracketed/parenthetical tags like [Chorus], [Verse 1], (x2)
-    text = _SECTION_TAG_RE.sub(" ", raw_text)
-    text = _REPEAT_RE.sub(" ", text)
-    # Normalize curly apostrophes and dashes
-    text = text.replace("\u2019", "'").replace("\u2018", "'").replace("\u2014", " ").replace("\u2013", " ")
-    # v3.3.0: Fold Latin diacritics (e.g., "façade" -> "facade", "café" -> "cafe", "naïve" -> "naive")
-    # so accented characters are never stripped into mid-word whitespace splits.
-    text = "".join(ch for ch in unicodedata.normalize("NFKD", text) if unicodedata.category(ch) != "Mn")
-    text = _NON_ALPHA_KEEP_APOSTROPHE_RE.sub(" ", text)
-
-    # Split hyphenated compounds into separate singable words (e.g., "well-known" -> "well", "known")
-    raw_tokens = []
-    for chunk in text.split():
-        for sub in chunk.split("-"):
-            sub = sub.strip("'")
-            if sub:
-                raw_tokens.append(sub)
-
+    """Strip non-sung markers and return normalized LyricWord list with line & stanza indices."""
     words: List[LyricWord] = []
-    for raw in raw_tokens:
-        align_tok = re.sub(r"[^a-z']", "", raw.lower())
-        if not align_tok or not any(ch.isalpha() for ch in align_tok):
+    line_idx = 0
+    stanza_idx = 0
+    stanza_has_words = False
+
+    for raw_line in raw_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            if stanza_has_words:
+                stanza_idx += 1
+                stanza_has_words = False
             continue
-        display = raw.lower()
-        words.append(
-            LyricWord(
-                index=len(words),
-                display=display,
-                align_token=align_tok,
-                syllables=estimate_english_syllables(display),
-            )
-        )
+
+        # Remove bracketed/parenthetical tags like [Chorus], [Verse 1], (x2)
+        text = _SECTION_TAG_RE.sub(" ", stripped)
+        text = _REPEAT_RE.sub(" ", text)
+        # Normalize curly apostrophes and dashes
+        text = text.replace("\u2019", "'").replace("\u2018", "'").replace("\u2014", " ").replace("\u2013", " ")
+        # v3.3.0: Fold Latin diacritics (e.g., "façade" -> "facade", "café" -> "cafe", "naïve" -> "naive")
+        # so accented characters are never stripped into mid-word whitespace splits.
+        text = "".join(ch for ch in unicodedata.normalize("NFKD", text) if unicodedata.category(ch) != "Mn")
+        text = _NON_ALPHA_KEEP_APOSTROPHE_RE.sub(" ", text)
+
+        # Split hyphenated compounds into separate singable words (e.g., "well-known" -> "well", "known")
+        line_words: List[LyricWord] = []
+        for chunk in text.split():
+            for sub in chunk.split("-"):
+                sub = sub.strip("'")
+                if not sub:
+                    continue
+                align_tok = re.sub(r"[^a-z']", "", sub.lower())
+                if not align_tok or not any(ch.isalpha() for ch in align_tok):
+                    continue
+                display = sub.lower()
+                line_words.append(
+                    LyricWord(
+                        index=len(words) + len(line_words),
+                        display=display,
+                        align_token=align_tok,
+                        syllables=estimate_english_syllables(display),
+                        line_index=line_idx,
+                        stanza_index=stanza_idx,
+                    )
+                )
+
+        if line_words:
+            words.extend(line_words)
+            line_idx += 1
+            stanza_has_words = True
+        else:
+            # Tag-only line like "[Chorus]" also marks a stanza boundary
+            if stanza_has_words:
+                stanza_idx += 1
+                stanza_has_words = False
+
     return words
