@@ -9,7 +9,7 @@ import time
 
 from .config import UTASCRIBE_VERSION, PipelineConfig
 from .lyrics import parse_english_lyrics
-from .stage1_separate import separate_and_clean_vocals
+from .stage1_separate import measure_integrated_lufs, separate_and_clean_vocals
 from .stage2_expression import (
     build_svp_expression_points,
     build_ustx_expression_curves,
@@ -18,6 +18,7 @@ from .stage2_expression import (
 from .stage2_tempo_pitch import extract_pitch_and_notes, extract_tempo_map
 from .stage3_align import (
     cross_reference_lyrics_and_notes,
+    lock_fcpe_voicing_onsets,
     refine_pcenter_word_onsets,
     run_mms_forced_alignment,
 )
@@ -133,6 +134,11 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
             aligned_words, pcenter_shifted = refine_pcenter_word_onsets(
                 aligned_words, stems.lead_dry_wav, pitch_track, cfg
             )
+        fcpe_onsets_locked = 0
+        if getattr(cfg, "enable_fcpe_onset_lock", True) and aligned_words:
+            aligned_words, fcpe_onsets_locked = lock_fcpe_voicing_onsets(
+                aligned_words, pitch_track, cfg
+            )
         aligned_notes, flags = cross_reference_lyrics_and_notes(
             raw_notes, aligned_words, time_axis, cfg, pitch_track=pitch_track
         )
@@ -146,6 +152,9 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
 
     off_vocal_ms = _wav_duration_ms(stems.off_vocal_wav)
     off_vocal_arg = stems.off_vocal_wav if stems.off_vocal_wav.exists() else None
+    off_vocal_lufs = measure_integrated_lufs(stems.off_vocal_wav) if off_vocal_arg else None
+    backing_arg = stems.backing_vocals_wav if (stems.backing_vocals_wav and stems.backing_vocals_wav.exists()) else None
+    backing_ms = _wav_duration_ms(backing_arg) if backing_arg else 0.0
 
     ustx_path = work_dir / f"{project_name}.ustx"
     write_ustx(
@@ -182,6 +191,9 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
             off_vocal_wav=off_vocal_arg,
             off_vocal_duration_ms=off_vocal_ms,
             expression_points=svp_expr_pts,
+            off_vocal_lufs=off_vocal_lufs,
+            backing_vocals_wav=backing_arg,
+            backing_vocals_duration_ms=backing_ms,
         )
         print(f"          Also exported Synthesizer V Studio 2 Hybrid project: {svp_path}")
 
@@ -205,6 +217,9 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
         "expression_strength": cfg.expression_strength if cfg.enable_human_expression else 0.0,
         "deecho_enabled": cfg.use_deecho_model and (not cfg.skip_dereverb),
         "pcenter_words_snapped": pcenter_shifted,
+        "fcpe_onsets_locked": fcpe_onsets_locked,
+        "off_vocal_lufs": round(off_vocal_lufs, 2) if off_vocal_lufs is not None else None,
+        "backing_track_exported": bool(backing_arg and getattr(cfg, "export_backing_track", True)),
         "consonant_align_stem": align_wav.name,
         "exported_svp": str(svp_path.name) if svp_path else None,
         "svp_expression_points": svp_expr_counts,

@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Dict, Tuple
 
 
-UTASCRIBE_VERSION = "3.8.9h"
+UTASCRIBE_VERSION = "3.9.8"
 
 VOICE_RANGE_PRESETS: Dict[str, Tuple[float, float]] = {
     "Low (Bass / Baritone: 60-850 Hz)": (60.0, 850.0),
@@ -66,6 +66,7 @@ class PipelineConfig:
     vocal_only: bool = False
     skip_karaoke: bool = True   # Opt-in (--karaoke): karaoke models often strip double-tracked lead vocals
     keep_backing_in_off_vocal: bool = False  # Mix karaoke backing harmonies back into off_vocal.wav
+    export_backing_track: bool = True  # v3.9.0: Export Stage 1B backing stem as an optional muted track in .svp
     skip_dereverb: bool = False
     use_deecho_model: bool = False  # v3.0.6: Default to Anvuew De-Reverb (preserves double-tracked choruses); opt-in De-Echo for heavy delay
     consonant_restore_mix: float = 0.18  # Blend high-freq (>3.5 kHz) pre-dereverb consonants for Step 3 alignment
@@ -113,16 +114,20 @@ class PipelineConfig:
     # Stage 3: Forced Alignment, P-Center Vowel-Onset Snap & Cross-Referencing
     lyric_aligner: str = "mms_fa"      # v3.7.3: "mms_fa" (stable default) | "hubertfa" (experimental, separate _HubertFA project)
     enable_pcenter_snap: bool = True   # v3.0: Snap consonant-initial word starts to acoustic vowel P-center
+    enable_fcpe_onset_lock: bool = True  # v3.9.0: Lock post-rest & unvoiced-consonant starts to exact FCPE voicing onset
+    fcpe_onset_max_shift_ms: float = 55.0  # v3.9.0: Max forward shift to lock onto FCPE voicing onset
+    enable_syntactic_boundary_guard: bool = True  # v3.9.4: Local spaCy + line-break syntactic phrase-boundary cross-reference
     game_boundary_snap_ms: float = 190.0  # v3.6.1: Snap early word starts to GAME pitch-change note boundaries
     pcenter_max_shift_ms: float = 40.0  # Max forward shift from consonant onset to vowel nucleus
     min_note_ticks: int = 30  # Fallback floor (1/16th of a quarter note at 480 PPQ)
     min_note_ms: float = 45.0  # Millisecond-aware minimum note duration (safe across half/double-time BPMs)
     low_confidence_threshold: float = 0.18
     min_word_split_gap_sec: float = 0.04
-    keep_adlibs: bool = False  # Off by default so reverb/breath tails never become loud "a" barks
+    keep_adlibs: bool = True  # v3.9.0: Retain isolated wordless ad-lib vowel islands ("oo", "oh", "a")
     adlib_min_duration_sec: float = 0.30
     adlib_min_isolation_sec: float = 0.25  # Must be separated from neighbor words by >= 250 ms
     adlib_lyric: str = "a"
+    adlib_auto_vowel: bool = True  # v3.9.0: Classify isolated ad-lib vowels ("oo", "oh", "a")
     legato_bridge_max_ms: float = 160.0  # Bridge tiny intra-phrase consonant gaps (<= 160 ms) for smooth legato
     max_continuation_gap_ms: float = 150.0  # Never stretch a word across >150 ms silence to reach an orphan '+'/'+~'
     short_word_min_pad_ms: float = 110.0  # Give ultra-short words (< 95 ms) room to articulate into trailing rests
@@ -140,4 +145,7 @@ class PipelineConfig:
     svp_default_singer: str = "ANRI Arcane RDX"     # v3.2.0: Auto-load this SynthV voice database when opening .svp
     svp_vocal_mode: str = ""         # Optional SynthV vocalModePreset (e.g. Power, Solid, Clear)
     svp_include_pitch_delta: bool = False  # Keep False for Hybrid "AI Base + Human Envelope" (instantMode=True)
+    enable_dynamic_mix_calibration: bool = True  # v3.9.0: Auto-calibrate .svp mixer faders from off_vocal integrated LUFS
+    svp_target_off_vocal_lufs: float = -18.0  # v3.9.0: Target instrumental loudness in .svp mix
+    enable_ustx_realism_pass: bool = False  # v3.9.0: Optional .ustx breath markers + dynamic velocity pass (off by default)
     export_legacy_ust: bool = True

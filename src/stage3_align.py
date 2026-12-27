@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Tuple
 
+import re
 import numpy as np
 
 from .config import PipelineConfig
@@ -603,6 +604,99 @@ def refine_pcenter_word_onsets(
     return refined, shifted_count
 
 
+
+_UNVOICED_ONSET_PREFIXES = ("sh", "ch", "th", "ph", "wh", "p", "t", "k", "f", "s", "h", "c", "q", "x")
+
+
+def lock_fcpe_voicing_onsets(
+    aligned_words: List[AlignedWord],
+    pitch_track,
+    cfg: PipelineConfig,
+) -> Tuple[List[AlignedWord], int]:
+    """v3.9.0: Lock post-rest and unvoiced-consonant word starts to the exact FCPE voicing-onset frame.
+
+    Tightens beat feel without chopping consonant articulation time by scanning for the first
+    sustained voiced frame (2+ consecutive frames with pitch_hz > 0 and confidence >= threshold).
+    """
+    if (
+        not getattr(cfg, "enable_fcpe_onset_lock", True)
+        or not aligned_words
+        or pitch_track is None
+    ):
+        return aligned_words, 0
+
+    ts_f0 = np.asarray(getattr(pitch_track, "timestamps", []), dtype=np.float64)
+    f0_hz = np.asarray(getattr(pitch_track, "pitch_hz", []), dtype=np.float64)
+    conf_f0 = np.asarray(getattr(pitch_track, "confidence", []), dtype=np.float64)
+    if ts_f0.size < 4 or f0_hz.size != ts_f0.size:
+        return aligned_words, 0
+
+    max_shift_sec = max(0.01, float(getattr(cfg, "fcpe_onset_max_shift_ms", 55.0)) / 1000.0)
+    conf_thresh = float(getattr(cfg, "f0_confidence_threshold", 0.55)) * 0.85
+    voiced_mask = (f0_hz > 0.0) & (conf_f0 >= conf_thresh) if conf_f0.size == ts_f0.size else (f0_hz > 0.0)
+
+    locked: List[AlignedWord] = []
+    locked_count = 0
+    for idx, aw in enumerate(aligned_words):
+        dur = aw.end_sec - aw.start_sec
+        if dur < 0.14:
+            locked.append(aw)
+            continue
+
+        prev_end = locked[-1].end_sec if locked else 0.0
+        gap_prev = aw.start_sec - prev_end
+        tok = (aw.word.align_token or aw.word.display or "").strip().lower()
+        is_post_rest = (idx == 0) or (gap_prev >= 0.12)
+        is_unvoiced_onset = any(tok.startswith(p) for p in _UNVOICED_ONSET_PREFIXES)
+
+        if not (is_post_rest or is_unvoiced_onset):
+            locked.append(aw)
+            continue
+
+        win_lo = max(prev_end + 0.005 if locked else 0.0, aw.start_sec - 0.015)
+        win_hi = min(aw.end_sec - 0.09, aw.start_sec + max_shift_sec, aw.start_sec + 0.40 * dur)
+        if win_hi <= win_lo:
+            locked.append(aw)
+            continue
+
+        i0 = int(np.searchsorted(ts_f0, win_lo, side="left"))
+        i1 = int(np.searchsorted(ts_f0, win_hi, side="right"))
+        if i1 - i0 < 2:
+            locked.append(aw)
+            continue
+
+        onset_t = None
+        for k in range(i0, i1 - 1):
+            if voiced_mask[k] and voiced_mask[k + 1]:
+                onset_t = float(ts_f0[k])
+                break
+
+        if onset_t is not None and abs(onset_t - aw.start_sec) >= 0.006 and (aw.end_sec - onset_t) >= 0.09:
+            new_syls = aw.syllable_spans
+            if new_syls:
+                clamped = [
+                    (max(onset_t, float(s0)), max(onset_t + 0.02, float(s1)))
+                    for s0, s1 in new_syls
+                ]
+                clamped[0] = (onset_t, max(onset_t + 0.02, clamped[0][1]))
+                new_syls = tuple(clamped)
+            locked.append(
+                AlignedWord(
+                    word=aw.word,
+                    start_sec=onset_t,
+                    end_sec=aw.end_sec,
+                    confidence=aw.confidence,
+                    syllable_spans=new_syls,
+                )
+            )
+            locked_count += 1
+        else:
+            locked.append(aw)
+
+    if locked_count > 0:
+        print(f"          [Stage 3A] FCPE voicing-onset lock tightened {locked_count} word start(s).")
+    return locked, locked_count
+
 def _fix_orphan_line_start_words(
     aligned_words: List[AlignedWord],
     raw_notes: List[RawNote],
@@ -624,22 +718,28 @@ def _fix_orphan_line_start_words(
         cur_aw = out[i]
         next_aw = out[i + 1]
 
-        # Skip phoneme-aligned words (HubertFA)
-        if getattr(cur_aw, "syllable_spans", ()):
+        # Only skip high-confidence phoneme-aligned words; low-conf stranded line-starts
+        # (e.g. "but" stranded 1.6s before the chorus) still need orphan rescue
+        if getattr(cur_aw, "syllable_spans", ()) and cur_aw.confidence >= 0.12:
             continue
 
         prev_line = getattr(prev_aw.word, "line_index", 0)
         cur_line = getattr(cur_aw.word, "line_index", 0)
         next_line = getattr(next_aw.word, "line_index", 0)
 
-        # Must be the first word of a new line, followed by another word on the same line
-        if cur_line == prev_line or next_line != cur_line:
-            continue
         if cur_aw.confidence >= 0.12:
             continue
 
         gap_prev = cur_aw.start_sec - prev_aw.end_sec
         gap_next = next_aw.start_sec - cur_aw.end_sec
+
+        # Standard case: first word of a new line followed by another word on the same line
+        is_line_start = (cur_line != prev_line and next_line == cur_line)
+        # Standalone/severely stranded case (e.g. "But\nYou didn't have to cut me off" at conf=0.002, gap_next=1.62s)
+        is_severely_stranded = (cur_line != prev_line and cur_aw.confidence < 0.05 and gap_next >= 1.00 and gap_prev >= 0.25)
+        if not (is_line_start or is_severely_stranded):
+            continue
+
         glued_to_prev = (gap_prev <= 0.18 and gap_next >= 0.45)
         stranded_in_solo = (
             (cur_aw.confidence < 0.05 and gap_next >= 0.80)
@@ -669,12 +769,198 @@ def _fix_orphan_line_start_words(
                 start_sec=float(target_start),
                 end_sec=float(target_end),
                 confidence=cur_aw.confidence,
-                syllable_spans=cur_aw.syllable_spans,
+                syllable_spans=(),  # Clear stale pre-rescue spans after moving across gap
             )
             rescued += 1
 
     if rescued > 0:
         print(f"          [Stage 3B] Orphan line-start snap rescued {rescued} drifted word(s).")
+    return out
+
+
+def _fix_orphan_line_end_words(
+    aligned_words: List[AlignedWord],
+    raw_notes: List[RawNote],
+) -> List[AlignedWord]:
+    """v3.8.9k: Mirror of orphan line-start rescue for line-ending words pulled across a breath gap
+    onto the start of the NEXT line (e.g. 'feels so ... [1.03s gap] ... rough | no you didn't').
+    """
+    if len(aligned_words) < 3:
+        return list(aligned_words)
+
+    out = list(aligned_words)
+    sorted_notes = sorted(raw_notes, key=lambda n: n.start_sec) if raw_notes else []
+    rescued = 0
+
+    for i in range(1, len(out) - 1):
+        prev_aw = out[i - 1]
+        cur_aw = out[i]
+        next_aw = out[i + 1]
+
+        prev_line = getattr(prev_aw.word, "line_index", 0)
+        cur_line = getattr(cur_aw.word, "line_index", 0)
+        next_line = getattr(next_aw.word, "line_index", 0)
+
+        # Must be the final word of a lyric line, followed by a new line
+        if cur_line != prev_line or next_line == cur_line:
+            continue
+        # v3.8.9q: Allow up to 0.45 confidence for line-end words pulled across a breath gap (e.g. "heir")
+        if cur_aw.confidence >= 0.45:
+            continue
+
+        gap_prev = cur_aw.start_sec - prev_aw.end_sec
+        gap_next = next_aw.start_sec - cur_aw.end_sec
+        if not (gap_prev >= 0.55 and gap_next <= 0.16):
+            continue
+
+        # 1) Look for an unaligned singing note immediately following prev_aw.end_sec
+        target_start = None
+        target_end = None
+        for n in sorted_notes:
+            if n.start_sec >= prev_aw.end_sec - 0.05 and n.end_sec <= cur_aw.start_sec - 0.25:
+                if n.start_sec - prev_aw.end_sec <= 0.25:
+                    target_start = max(prev_aw.end_sec, n.start_sec)
+                    target_end = n.end_sec
+                    break
+
+        # 2) Otherwise, if prev_aw stretched long (e.g. 'so' at 690ms swallowed 'rough'), share its tail
+        if target_start is None or target_end is None:
+            prev_dur = prev_aw.end_sec - prev_aw.start_sec
+            if prev_dur >= 0.45:
+                tail = min(0.32, max(0.18, 0.42 * prev_dur))
+                split_t = prev_aw.end_sec - tail
+                if split_t - prev_aw.start_sec >= 0.18:
+                    prev_syls = prev_aw.syllable_spans
+                    if prev_syls:
+                        clamped = [(max(prev_aw.start_sec, min(split_t, float(s0))), max(prev_aw.start_sec, min(split_t, float(s1)))) for s0, s1 in prev_syls]
+                        clamped[-1] = (min(clamped[-1][0], split_t), split_t)
+                        prev_syls = tuple(clamped)
+                    out[i - 1] = AlignedWord(
+                        word=prev_aw.word,
+                        start_sec=prev_aw.start_sec,
+                        end_sec=float(split_t),
+                        confidence=prev_aw.confidence,
+                        syllable_spans=prev_syls,
+                    )
+                    target_start = split_t
+                    target_end = prev_aw.end_sec
+            if target_start is None or target_end is None:
+                est_dur = min(0.38, max(0.18, 0.24 * max(1, cur_aw.word.syllables)), gap_prev - 0.15)
+                target_start = prev_aw.end_sec
+                target_end = prev_aw.end_sec + est_dur
+
+        if target_end - target_start >= 0.10:
+            out[i] = AlignedWord(
+                word=cur_aw.word,
+                start_sec=float(target_start),
+                end_sec=float(target_end),
+                confidence=cur_aw.confidence,
+                syllable_spans=(),
+            )
+            rescued += 1
+
+    if rescued > 0:
+        print(f"          [Stage 3B] Orphan line-end snap rescued {rescued} drifted word(s).")
+    return out
+
+
+_UNSTRESSED_FUNC_WORDS = frozenset({
+    "a", "an", "the", "and", "but", "or", "for", "of", "to", "in", "on", "at",
+    "that", "it", "is", "was", "as", "by", "if",
+})
+
+
+def _fix_function_word_overstretch(
+    aligned_words: List[AlignedWord],
+) -> List[AlignedWord]:
+    """v3.8.9n: Prevent unstressed single-syllable function words ('but', 'that', 'and', etc.)
+    from over-stretching across silence or extra notes and crushing immediately following words
+    into <100ms stubs (e.g. 'but' 880ms crushing 'admit that i was', or 'that' stretching 3.28s)."""
+    if not aligned_words:
+        return list(aligned_words)
+
+    def _clamp_s(spans, w0: float, w1: float):
+        if not spans:
+            return ()
+        clamped = [(max(w0, min(w1, float(s0))), max(w0, min(w1, float(s1)))) for s0, s1 in spans]
+        clamped[0] = (w0, max(w0, clamped[0][1]))
+        clamped[-1] = (min(clamped[-1][0], w1), w1)
+        return tuple(clamped)
+
+    out = list(aligned_words)
+    n = len(out)
+    i = 0
+    while i < n:
+        aw = out[i]
+        tok = aw.word.align_token.lower()
+        dur = aw.end_sec - aw.start_sec
+        if tok in _UNSTRESSED_FUNC_WORDS and dur > 0.55:
+            # Case A: Overstretched function word followed on the same line by crushed words
+            cur_li = aw.word.line_index
+            cluster_end = i
+            crushed_cnt = 0
+            crushed_multi = False
+            for j in range(i + 1, min(n, i + 6)):
+                wj = out[j]
+                if wj.word.line_index != cur_li:
+                    break
+                gap_j = wj.start_sec - out[j - 1].end_sec
+                if gap_j > 0.25:
+                    break
+                dj = wj.end_sec - wj.start_sec
+                syl_j = max(1, wj.word.syllables)
+                is_crushed = (dj < 0.115) or (syl_j >= 2 and dj < 0.155)
+                if is_crushed:
+                    crushed_cnt += 1
+                    if syl_j >= 2 and dj < 0.115:
+                        crushed_multi = True
+                    cluster_end = j
+                elif crushed_cnt == 0 and j == i + 1 and dj < 0.28:
+                    # Allow 1 short connector (e.g. "i'll") immediately before the crushed run
+                    cluster_end = j
+                else:
+                    break
+
+            if (crushed_cnt >= 2 or crushed_multi) and cluster_end > i:
+                span_end = out[cluster_end].end_sec
+                new_end_i = aw.start_sec + min(0.28, max(0.16, dur * 0.35))
+                if span_end - new_end_i >= 0.12 * (cluster_end - i):
+                    out[i] = AlignedWord(
+                        word=aw.word,
+                        start_sec=aw.start_sec,
+                        end_sec=new_end_i,
+                        confidence=aw.confidence,
+                        syllable_spans=_clamp_s(aw.syllable_spans, aw.start_sec, new_end_i),
+                    )
+                    weights = [max(1.0, float(out[k].word.syllables)) for k in range(i + 1, cluster_end + 1)]
+                    tot_w = sum(weights)
+                    t_cur = new_end_i
+                    avail = span_end - new_end_i
+                    for idx_w, k in enumerate(range(i + 1, cluster_end + 1)):
+                        wk = out[k]
+                        t_nxt = span_end if idx_w == len(weights) - 1 else (t_cur + avail * (weights[idx_w] / tot_w))
+                        out[k] = AlignedWord(
+                            word=wk.word,
+                            start_sec=t_cur,
+                            end_sec=t_nxt,
+                            confidence=wk.confidence,
+                            syllable_spans=(),
+                        )
+                        t_cur = t_nxt
+                    i = cluster_end + 1
+                    continue
+
+            # Case B: Runaway >1.5s single-syllable function word (e.g. duet overlap belt on "that")
+            if dur > 1.50:
+                capped_end = aw.start_sec + 0.45
+                out[i] = AlignedWord(
+                    word=aw.word,
+                    start_sec=aw.start_sec,
+                    end_sec=capped_end,
+                    confidence=aw.confidence,
+                    syllable_spans=_clamp_s(aw.syllable_spans, aw.start_sec, capped_end),
+                )
+        i += 1
     return out
 
 
@@ -693,12 +979,21 @@ def _snap_words_to_note_boundaries(
     if len(raw_notes) < 2 or len(aligned_words) < 2 or snap_window_sec <= 0.0:
         return list(aligned_words)
 
+    def _clamp_syls(spans, w0: float, w1: float):
+        if not spans:
+            return ()
+        clamped = [(max(w0, min(w1, float(s0))), max(w0, min(w1, float(s1)))) for s0, s1 in spans]
+        clamped[0] = (w0, max(w0, clamped[0][1]))
+        clamped[-1] = (min(clamped[-1][0], w1), w1)
+        return tuple(clamped)
+
     snapped = [
         AlignedWord(
             word=aw.word,
             start_sec=aw.start_sec,
             end_sec=aw.end_sec,
             confidence=aw.confidence,
+            syllable_spans=aw.syllable_spans,
         )
         for aw in aligned_words
     ]
@@ -733,6 +1028,7 @@ def _snap_words_to_note_boundaries(
                         start_sec=new_start,
                         end_sec=aw.end_sec,
                         confidence=aw.confidence,
+                        syllable_spans=_clamp_syls(aw.syllable_spans, new_start, aw.end_sec),
                     )
                     if prev_aw.end_sec < n_cur.end_sec:
                         snapped[idx_aw - 1] = AlignedWord(
@@ -740,6 +1036,7 @@ def _snap_words_to_note_boundaries(
                             start_sec=prev_aw.start_sec,
                             end_sec=n_cur.end_sec,
                             confidence=prev_aw.confidence,
+                            syllable_spans=_clamp_syls(prev_aw.syllable_spans, prev_aw.start_sec, n_cur.end_sec),
                         )
             break
 
@@ -987,13 +1284,22 @@ def _fix_sliver_and_syllable_glitches(
             is_step_stolen = (prev_syl <= 1 and prev_ms <= 350.0 and cur_ms <= 380.0 and tone_diff >= 2 and cur_ms > nxt_ms)
             # Case 4 (v3.8.7): Big >= 4-semitone leap on a held phrase tail directly into a pinched next word ("breathe -> i")
             is_leap_stolen = (tone_diff >= 4 and cur_ms <= 650.0 and nxt_ms <= 180.0)
+            # Case 5 (v3.9.1): Held chorus-note leap-steal ("else -> - (2.0s@54) -> does (0.2s@54)")
+            nxt_syl = word_syllables.get(nxt.word_index, 1)
+            is_held_leap_stolen = (
+                prev_syl <= 1
+                and nxt_syl <= 1
+                and tone_diff >= 3
+                and cur_ms >= 3.0 * max(1.0, nxt_ms)
+                and cur_ms >= 500.0
+            )
             if (
                 nxt.word_index >= 0
                 and nxt.word_index != cur.word_index
                 and nxt.lyric not in ("+", "+~")
                 and -15.0 <= gap_to_nxt_ms <= 45.0
                 and cur.tone == nxt.tone
-                and (is_pinched_stolen or is_jump_stolen or is_step_stolen or is_leap_stolen)
+                and (is_pinched_stolen or is_jump_stolen or is_step_stolen or is_leap_stolen or is_held_leap_stolen)
             ):
                 # Merge cur into nxt (giving nxt its stolen onset!)
                 merged_end_tick = max(cur.position_tick + cur.duration_tick, nxt.position_tick + nxt.duration_tick)
@@ -1053,15 +1359,22 @@ def _fix_sliver_and_syllable_glitches(
             syl_a = word_syllables.get(a.word_index, 1)
             a_ms = (a.end_sec - a.start_sec) * 1000.0
             b_ms = (b.end_sec - b.start_sec) * 1000.0
+            # v3.9.1: Also catch inverted 2-syl same-pitch splits even for phoneme-aligned words
+            # (e.g. "shyness" 183ms@54 + "+" 450ms@54 + "+~" 291ms@53 -> "shy-" 633ms@54 + "+" 291ms@53)
+            is_inverted_2syl = (
+                syl_a == 2
+                and a_ms < 220.0
+                and b_ms >= 1.8 * a_ms
+                and (a_ms + b_ms) <= 800.0
+            )
             if (
                 a.word_index >= 0
-                and a.word_index not in phoneme_aligned_words
+                and ((a.word_index not in phoneme_aligned_words and (a_ms + b_ms) <= 340.0) or is_inverted_2syl)
                 and syl_a >= 2
                 and b.word_index == a.word_index
                 and a.lyric not in ("+", "+~")
                 and b.lyric == "+"
                 and a.tone == b.tone
-                and (a_ms + b_ms) <= 340.0
             ):
                 c = p1[idx_1b + 2]
                 c_ms = (c.end_sec - c.start_sec) * 1000.0
@@ -1117,22 +1430,60 @@ def _fix_sliver_and_syllable_glitches(
             nxt_ms = (nxt.end_sec - nxt.start_sec) * 1000.0
             total_ms = (nxt.end_sec - cur.start_sec) * 1000.0
             same_pitch = (cur.tone == nxt.tone)
+            # Compute full word span so ratio-based checks see slow held multi-syllable words
+            w_end_idx = i + 1
+            while w_end_idx + 1 < len(p1) and p1[w_end_idx + 1].word_index == cur.word_index:
+                w_end_idx += 1
+            word_total_ms = (p1[w_end_idx].end_sec - cur.start_sec) * 1000.0 if cur.lyric != "+" else total_ms
+
+            # v3.9.3: Include immediately following '+~' ties in syllable 2's effective duration
+            syl2_tied_end_sec = nxt.end_sec
+            t_scan = i + 2
+            while t_scan < len(p1) and p1[t_scan].word_index == cur.word_index and p1[t_scan].lyric == "+~":
+                syl2_tied_end_sec = p1[t_scan].end_sec
+                t_scan += 1
+            syl2_tied_ms = (syl2_tied_end_sec - nxt.start_sec) * 1000.0
+
             is_first_sliver = (cur.lyric != "+" and cur_ms < 95.0 and nxt_ms >= 150.0 and total_ms >= 220.0)
             is_mid_sliver = (cur.lyric == "+" and cur_ms < 105.0 and nxt_ms >= 180.0 and total_ms >= 250.0)
-            if is_first_sliver or is_mid_sliver:
+            # v3.9.3: Ratio-based crushed first syllable on slow/legato multi-syllable words
+            # (e.g. "paralyzed", "dreaming", "comfort" 161ms/3116ms, "content" 123ms + 231ms + 764ms)
+            is_ratio_crushed = (
+                cur.lyric != "+"
+                and cur_ms < 210.0
+                and word_total_ms >= 600.0
+                and (cur_ms / max(1.0, word_total_ms)) < 0.16
+                and syl2_tied_ms >= 3.0 * max(1.0, cur_ms)
+                and nxt_ms >= 180.0
+            )
+            if is_first_sliver or is_mid_sliver or is_ratio_crushed:
                 total_ticks = (nxt.position_tick + nxt.duration_tick) - cur.position_tick
                 if total_ticks >= 60:
                     if same_pitch:
                         if is_mid_sliver:
                             target_first_ms = min(200.0, total_ms * 0.35)
                             first_ticks = max(30, time_axis.ms_to_ticks(target_first_ms, at_tick=cur.position_tick))
+                        elif is_ratio_crushed:
+                            # Same-pitch multi-syllable equalizer: give syllable 1 ~30% up to 480ms
+                            target_first_ms = min(480.0, max(240.0, total_ms * 0.25))
+                            first_ticks = max(30, time_axis.ms_to_ticks(target_first_ms, at_tick=cur.position_tick))
                         else:
                             first_ticks = max(30, int(round(total_ticks * 0.45)))
                     else:
-                        # Cross-pitch: gently expand sliver to ~120 ms while keeping nxt >= 110 ms
-                        max_borrow_ms = max(0.0, nxt_ms - 110.0)
-                        target_first_ms = min(cur_ms + max_borrow_ms, min(125.0, total_ms * 0.42))
-                        first_ticks = max(30, time_axis.ms_to_ticks(target_first_ms, at_tick=cur.position_tick))
+                        if is_ratio_crushed:
+                            # v3.9.5: Use full tied word duration for target (e.g. "journey" 1.8s -> ~380ms,
+                            # "content" 1.1s -> ~240ms) and allow tighter keep-floor (115ms) on '+' when tied.
+                            has_long_ties = syl2_tied_ms > nxt_ms + 200.0
+                            min_nxt_keep = 115.0 if has_long_ties else 200.0
+                            max_borrow_ms = max(0.0, nxt_ms - min_nxt_keep)
+                            target_base = max(total_ms * 0.38, word_total_ms * 0.22) if has_long_ties else (total_ms * 0.38)
+                            target_first_ms = min(cur_ms + max_borrow_ms, min(390.0, max(260.0, target_base)))
+                            first_ticks = max(30, time_axis.ms_to_ticks(target_first_ms, at_tick=cur.position_tick))
+                        else:
+                            # Cross-pitch: gently expand sliver to ~120 ms while keeping nxt >= 110 ms
+                            max_borrow_ms = max(0.0, nxt_ms - 110.0)
+                            target_first_ms = min(cur_ms + max_borrow_ms, min(125.0, total_ms * 0.42))
+                            first_ticks = max(30, time_axis.ms_to_ticks(target_first_ms, at_tick=cur.position_tick))
                     second_ticks = total_ticks - first_ticks
                     if second_ticks >= 30 and first_ticks > cur.duration_tick:
                         split_sec = cur.start_sec + (nxt.end_sec - cur.start_sec) * (first_ticks / float(total_ticks))
@@ -1141,6 +1492,33 @@ def _fix_sliver_and_syllable_glitches(
                         nxt.position_tick = cur.position_tick + first_ticks
                         nxt.duration_tick = second_ticks
                         nxt.start_sec = split_sec
+
+    # Pass 2F (v3.9.3): Same-pitch 3-syllable middle-syllable cap (prevents holding unstressed middle schwas
+    # like "paralyzed" 480ms + 2202ms + 1139ms all on p=61 -> caps middle syl to ~320ms, shifts hold to final syl).
+    for i in range(len(p1) - 2):
+        s0, s1, s2 = p1[i], p1[i + 1], p1[i + 2]
+        if (
+            s0.word_index >= 0
+            and s1.word_index == s0.word_index
+            and s2.word_index == s0.word_index
+            and s0.lyric not in ("+", "+~")
+            and s1.lyric == "+"
+            and s2.lyric == "+"
+            and s0.tone == s1.tone == s2.tone
+        ):
+            s1_ms = (s1.end_sec - s1.start_sec) * 1000.0
+            s2_ms = (s2.end_sec - s2.start_sec) * 1000.0
+            if s1_ms > 600.0 and s1_ms > s2_ms:
+                target_s1_ms = 320.0
+                new_s1_ticks = max(30, time_axis.ms_to_ticks(target_s1_ms, at_tick=s1.position_tick))
+                pair_end_tick = s2.position_tick + s2.duration_tick
+                if new_s1_ticks < s1.duration_tick and (pair_end_tick - (s1.position_tick + new_s1_ticks)) >= 60:
+                    s1.duration_tick = new_s1_ticks
+                    new_split_sec = s1.start_sec + (target_s1_ms / 1000.0)
+                    s1.end_sec = new_split_sec
+                    s2.position_tick = s1.position_tick + new_s1_ticks
+                    s2.duration_tick = pair_end_tick - s2.position_tick
+                    s2.start_sec = new_split_sec
 
     # Pass 2D (v3.6.6 — runs BEFORE Pass 2B): Same-pitch trailing '+~' stub handoff to next word.
     # Must run before multi-syllable de-dup so a tiny trailing '+~' stub on the next word's pitch
@@ -1302,9 +1680,26 @@ def _fix_sliver_and_syllable_glitches(
         cur_ms = (cur.end_sec - cur.start_sec) * 1000.0
         prev_ms = (prev.end_sec - prev.start_sec) * 1000.0
         gap_ms = (cur.start_sec - prev.end_sec) * 1000.0
-        if cur_ms < 95.0 and prev_ms >= 320.0 and -10.0 <= gap_ms <= 40.0:
-            need_ms = min(75.0, max(0.0, 115.0 - cur_ms))
-            max_give_ms = max(0.0, prev_ms - 200.0)
+        is_pinched_short = (cur_ms < 95.0 and prev_ms >= 320.0)
+        is_pinched_same_pitch_content = (
+            len(cur.lyric) >= 4
+            and cur_ms < 180.0
+            and prev.lyric == "+"
+            and prev.tone == cur.tone
+            and prev_ms >= 380.0
+        )
+        is_pinched_after_tie = (
+            cur_ms < 140.0
+            and prev.lyric == "+~"
+            and prev.tone == cur.tone
+            and prev_ms >= 250.0
+        )
+        if (is_pinched_short or is_pinched_same_pitch_content or is_pinched_after_tie) and -10.0 <= gap_ms <= 40.0:
+            target_cur = 280.0 if is_pinched_same_pitch_content else (185.0 if is_pinched_after_tie else 115.0)
+            cap_borrow = 120.0 if is_pinched_same_pitch_content else 75.0
+            need_ms = min(cap_borrow, max(0.0, target_cur - cur_ms))
+            min_prev_keep = 180.0 if is_pinched_after_tie else 220.0
+            max_give_ms = max(0.0, prev_ms - min_prev_keep)
             borrow_ms = min(need_ms, max_give_ms)
             if borrow_ms >= 15.0:
                 borrow_ticks = time_axis.ms_to_ticks(borrow_ms, at_tick=prev.position_tick)
@@ -1540,6 +1935,851 @@ def _bridge_legato_gaps(
     return notes
 
 
+def _estimate_phoneme_density_floor_ms(word: str, syl: int) -> Tuple[float, float]:
+    """v3.8.9p: Estimate minimum articulation duration (thresh_ms, target_ms) from phoneme/consonant load.
+
+    SynthV needs more time to articulate multi-consonant words ('friends', 'change', 'cry',
+    'treat', 'loved', 'there's') than open 1-phoneme vowels ('a', 'i', 'oh').
+    """
+    clean = re.sub(r"[^a-z]", "", (word or "").lower())
+    syl_n = max(1, int(syl or 1))
+    if not clean:
+        return (105.0, 125.0)
+    # Count rough phoneme units: collapse common digraphs so 'sh'/'th'/'ch'/'ng'/'oo'/'ee' count as 1
+    collapsed = re.sub(r"(ch|sh|th|ph|wh|ng|ck|gh|qu|ee|oo|ea|ai|ay|oa|ou|ow|ie|igh)", "X", clean)
+    # Remove silent trailing 'e' on 1-syl words like 'change', 'love', 'like', 'make'
+    if syl_n == 1 and len(collapsed) >= 3 and collapsed.endswith("e") and collapsed[-2] not in "aeiouyX":
+        collapsed = collapsed[:-1]
+    n_units = max(1, len(collapsed))
+    # Count consonant letters/digraphs (onset/coda articulation load)
+    n_cons = sum(1 for ch in collapsed if ch not in "aeiouy")
+    if syl_n == 1:
+        if n_units <= 2 and n_cons <= 1:
+            # 'a', 'i', 'to', 'be', 'do', 'so', 'no', 'me', 'we', 'my', 'oh'
+            return (110.0, 130.0)
+        if n_units <= 3 and n_cons <= 2:
+            # 'the', 'you', 'and', 'get', 'can', 'for', 'now', 'say', 'was', 'but'
+            return (125.0, 145.0)
+        if n_cons >= 4 or n_units >= 5:
+            # 'friends', 'change', 'there's', 'things', 'stand', 'wrong', 'loved', 'treat'
+            return (160.0, 185.0)
+        # 3-consonant / cluster monosyllables: 'cry', 'shut', 'felt', 'club', 'need', 'love', 'don't'
+        return (145.0, 170.0)
+    elif syl_n == 2:
+        base_th = 175.0 + min(35.0, max(0, n_cons - 3) * 8.0)
+        return (base_th, base_th + 25.0)
+    else:
+        base_th = 80.0 * syl_n + min(40.0, max(0, n_cons - syl_n) * 6.0)
+        return (base_th, base_th + 30.0)
+
+
+def _post_mapping_stage3b_cleanup(
+    notes: List[AlignedNote],
+    word_syllables: Dict[int, int],
+    fallback_word_indices: set,
+    time_axis: TimeAxis,
+    cfg: PipelineConfig,
+    word_line_indices: Optional[Dict[int, int]] = None,
+    word_texts: Optional[Dict[int, str]] = None,
+) -> List[AlignedNote]:
+    """v3.8.9p GIGA Stage 3B Post-Mapping Suite:
+      Pass 1:  Normalize misplaced '+~' ('-') before '+' inside multi-syllable words.
+      Pass 2:  Trim/re-pitch trailing '+~' pitch-bleed tails (|jump|>=3st matching next word).
+      Pass 2B: Scrub isolated mid-note harmonic/octave spikes inside held '+~' ties (e.g. +7st/±12st).
+      Pass 3:  Fix fallback-note pitch direction after rests, clamp to local median, and expand choked stubs.
+      Pass 4:  Bidirectional function-word overstretch cap (leading AND trailing steals on monotone runs).
+      Pass 5:  Phoneme-density-aware bidirectional elastic rebalancer (3 sweeps, silence + neighbor surplus).
+      Pass 5B: Intra-word crushed-syllable equalizer (balances <100ms '+' syllables inside long words).
+    """
+    if not notes:
+        return notes
+
+    def _sync_note_times(n: AlignedNote) -> None:
+        n.start_sec = float(time_axis.tick_to_sec(n.position_tick))
+        n.end_sec = float(time_axis.tick_to_sec(n.position_tick + n.duration_tick))
+
+    def _group_words(note_list: List[AlignedNote]) -> List[List[AlignedNote]]:
+        groups: List[List[AlignedNote]] = []
+        for n in note_list:
+            if n.word_index >= 0 and n.lyric in ("+", "+~") and groups and groups[-1][0].word_index == n.word_index:
+                groups[-1].append(n)
+            else:
+                groups.append([n])
+        return groups
+
+    groups = _group_words(list(notes))
+
+    # --- Pass 0 (v3.9.8): Sub-80ms trailing '+' stub absorption ---
+    # Prevents vocal hiccups like "empty" (52ms '+' @ 68) or "nightly" (100ms -> 80ms) on fast tracks.
+    for grp in groups:
+        if grp[0].word_index < 0 or len(grp) < 2:
+            continue
+        if grp[-1].lyric == "+":
+            tail_ms = (grp[-1].end_sec - grp[-1].start_sec) * 1000.0
+            if tail_ms < 80.0 and abs(grp[-1].tone - grp[-2].tone) <= 6:
+                end_t = grp[-1].position_tick + grp[-1].duration_tick
+                grp[-2].duration_tick = max(grp[-2].duration_tick, end_t - grp[-2].position_tick)
+                _sync_note_times(grp[-2])
+                grp.pop()
+
+    # --- Pass 1: Normalize misplaced '+~' before '+' (skip >=6-note multi-phrase swallows) ---
+    for grp in groups:
+        if grp[0].word_index < 0 or len(grp) < 2 or len(grp) >= 6:
+            continue
+        while len(grp) >= 2 and grp[1].lyric == "+~" and ((grp[0].end_sec - grp[0].start_sec) * 1000.0) < 85.0:
+            g0, g1 = grp[0], grp[1]
+            new_end_t = max(g0.position_tick + g0.duration_tick, g1.position_tick + g1.duration_tick)
+            g0.duration_tick = new_end_t - g0.position_tick
+            g0.tone = g1.tone
+            _sync_note_times(g0)
+            grp.pop(1)
+        toks = [n.lyric for n in grp]
+        if "+~" in toks[1:] and "+" in toks[1:]:
+            first_slur = next(k for k in range(1, len(toks)) if toks[k] == "+~")
+            last_plus = max(k for k in range(1, len(toks)) if toks[k] == "+")
+            if first_slur < last_plus:
+                n_plus = sum(1 for t in toks[1:] if t == "+")
+                exp_syl = max(1, word_syllables.get(grp[0].word_index, 1))
+                target_plus = min(len(grp) - 1, max(n_plus, exp_syl - 1))
+                for k in range(1, len(grp)):
+                    grp[k].lyric = "+" if k <= target_plus else "+~"
+
+    # --- Pass 1B (v3.9.5): Post-normalization ratio-crushed onset rebalance ---
+    # Catches slow legato words whose syllable 2 was normalized from '+~' -> '+' in Pass 1
+    # (e.g. "comfort" 161ms@61 + 559ms@65 + ties totaling 3116ms -> expands "com-" to ~360ms).
+    for grp in groups:
+        if grp[0].word_index < 0 or len(grp) < 2 or grp[1].lyric != "+":
+            continue
+        g0, g1 = grp[0], grp[1]
+        g0_ms = (g0.end_sec - g0.start_sec) * 1000.0
+        g1_ms = (g1.end_sec - g1.start_sec) * 1000.0
+        w_tot_ms = (grp[-1].end_sec - g0.start_sec) * 1000.0
+        syl2_end_s = g1.end_sec
+        for k_t in range(2, len(grp)):
+            if grp[k_t].lyric == "+~":
+                syl2_end_s = grp[k_t].end_sec
+            else:
+                break
+        syl2_tied_ms = (syl2_end_s - g1.start_sec) * 1000.0
+        if (
+            g0_ms < 210.0
+            and w_tot_ms >= 600.0
+            and (g0_ms / max(1.0, w_tot_ms)) < 0.16
+            and syl2_tied_ms >= 3.0 * max(1.0, g0_ms)
+            and g1_ms >= 180.0
+            and abs((g1.start_sec - g0.end_sec) * 1000.0) <= 25.0
+        ):
+            has_ties = syl2_tied_ms > g1_ms + 200.0
+            min_g1_keep = 115.0 if has_ties else 200.0
+            max_borrow = max(0.0, g1_ms - min_g1_keep)
+            pair_ms = (g1.end_sec - g0.start_sec) * 1000.0
+            tgt_base = max(pair_ms * 0.38, w_tot_ms * 0.22) if has_ties else (pair_ms * 0.38)
+            tgt_g0_ms = min(g0_ms + max_borrow, min(390.0, max(260.0, tgt_base)))
+            add_ms = tgt_g0_ms - g0_ms
+            if add_ms >= 20.0:
+                tk_add = time_axis.ms_to_ticks(add_ms, at_tick=g0.position_tick)
+                tk_add = min(tk_add, max(0, g1.duration_tick - 30))
+                if tk_add > 0:
+                    g0.duration_tick += tk_add
+                    _sync_note_times(g0)
+                    g1.position_tick += tk_add
+                    g1.duration_tick -= tk_add
+                    _sync_note_times(g1)
+
+    # --- Pass 2: Trailing pitch-bleed tail trimmer (|jump|>=3st matching next word's pitch) ---
+    for i in range(len(groups) - 1):
+        grp = groups[i]
+        nxt_grp = groups[i + 1]
+        if grp[0].word_index < 0 or nxt_grp[0].word_index < 0 or len(grp) < 2:
+            continue
+        tail = grp[-1]
+        prev = grp[-2]
+        nxt0 = nxt_grp[0]
+        if tail.lyric != "+~":
+            continue
+        tail_ms = (tail.end_sec - tail.start_sec) * 1000.0
+        gap_ms = (nxt0.start_sec - tail.end_sec) * 1000.0
+        if (
+            abs(tail.tone - prev.tone) >= 3
+            and abs(tail.tone - nxt0.tone) <= 1
+            and -5.0 <= gap_ms <= 200.0
+            and tail_ms <= 550.0
+        ):
+            nxt_dur_ms = (nxt_grp[-1].end_sec - nxt0.start_sec) * 1000.0
+            if tail_ms <= 260.0 and nxt_dur_ms < 160.0 and gap_ms <= 20.0:
+                end_nxt = nxt0.position_tick + nxt0.duration_tick
+                nxt0.position_tick = tail.position_tick
+                nxt0.duration_tick = max(15, end_nxt - nxt0.position_tick)
+                _sync_note_times(nxt0)
+                grp.pop()
+            else:
+                end_tail = tail.position_tick + tail.duration_tick
+                prev.duration_tick = max(prev.duration_tick, end_tail - prev.position_tick)
+                _sync_note_times(prev)
+                grp.pop()
+
+    # --- Pass 2B: Mid-note harmonic/octave spike scrubber inside held '+~' ties ---
+    # Fixes brief +5..+14st harmonic/reverb glitches like 'long' [61, 62, 69(120ms), 61].
+    for grp in groups:
+        if grp[0].word_index < 0 or len(grp) < 3 or len(grp) >= 8:
+            continue
+        k = 1
+        while k < len(grp) - 1:
+            cur_n = grp[k]
+            prev_n = grp[k - 1]
+            next_n = grp[k + 1]
+            cur_ms = (cur_n.end_sec - cur_n.start_sec) * 1000.0
+            if (
+                cur_n.lyric == "+~"
+                and cur_ms <= 260.0
+                and abs(cur_n.tone - prev_n.tone) >= 5
+                and abs(cur_n.tone - next_n.tone) >= 5
+                and abs(prev_n.tone - next_n.tone) <= 2
+            ):
+                # Merge the harmonic spike cleanly into prev_n
+                prev_n.duration_tick = max(
+                    prev_n.duration_tick,
+                    (cur_n.position_tick + cur_n.duration_tick) - prev_n.position_tick,
+                )
+                _sync_note_times(prev_n)
+                grp.pop(k)
+                continue
+            k += 1
+
+    # --- Pass 2C (v3.9.6): Sub-harmonic / backing-harmony pitch-drop guard ---
+    # 1. Intra-word onset drop: e.g. "time" 61->68, "second" 63->71
+    for grp in groups:
+        if grp[0].word_index < 0 or len(grp) < 2:
+            continue
+        if (grp[1].tone - grp[0].tone) >= 5 and ((grp[0].end_sec - grp[0].start_sec) * 1000.0) <= 450.0:
+            grp[0].tone = grp[1].tone
+    # 2. Unstressed mid-word trough: e.g. "looking" 68 -> 63 -> "for" 68
+    for i in range(len(groups) - 1):
+        grp = groups[i]
+        if grp[0].word_index < 0 or len(grp) < 2:
+            continue
+        nxt_grp = groups[i + 1]
+        if nxt_grp[0].word_index < 0:
+            continue
+        same_ln_nxt = (
+            word_line_indices is None
+            or word_line_indices.get(grp[0].word_index, -1) == word_line_indices.get(nxt_grp[0].word_index, -2)
+        )
+        if same_ln_nxt and ((nxt_grp[0].start_sec - grp[-1].end_sec) * 1000.0) <= 120.0:
+            if (
+                grp[-1].lyric == "+"
+                and (grp[0].tone - grp[-1].tone) >= 5
+                and (nxt_grp[0].tone - grp[-1].tone) >= 5
+                and abs(grp[0].tone - nxt_grp[0].tone) <= 2
+            ):
+                grp[-1].tone = grp[0].tone
+    # 3. Phrase-aware pickup pitch-drop clamp: 1-2 short pickup words sitting >= 6st below their same-line anchor
+    #    (e.g. "the day" 59,59 -> "turns" 68; "a cheap" 63,63 -> "facade" 71; "there's" 61 -> "nothing" 68)
+    for i in range(len(groups) - 1):
+        grp = groups[i]
+        nxt_grp = groups[i + 1]
+        if grp[0].word_index < 0 or nxt_grp[0].word_index < 0:
+            continue
+        wi = grp[0].word_index
+        nwi = nxt_grp[0].word_index
+        same_ln = (
+            word_line_indices is None
+            or word_line_indices.get(wi, -1) == word_line_indices.get(nwi, -2)
+        )
+        gap_nxt_ms = (nxt_grp[0].start_sec - grp[-1].end_sec) * 1000.0
+        dur_ms = (grp[-1].end_sec - grp[0].start_sec) * 1000.0
+        if same_ln and gap_nxt_ms <= 150.0 and dur_ms <= 520.0 and (nxt_grp[0].tone - grp[0].tone) >= 6:
+            # Confirm it's a phrase pickup (first word on line, or preceded by a rest >= 250ms, or preceded by another dipped pickup)
+            prev_is_boundary = (
+                i == 0
+                or ((grp[0].start_sec - groups[i - 1][-1].end_sec) * 1000.0) >= 250.0
+                or (
+                    word_line_indices is not None
+                    and word_line_indices.get(wi, -1) != word_line_indices.get(groups[i - 1][0].word_index, -2)
+                )
+            )
+            prev_is_same_dipped_pickup = (
+                i > 0
+                and abs(groups[i - 1][0].tone - grp[0].tone) <= 1
+                and ((groups[i - 1][-1].end_sec - groups[i - 1][0].start_sec) * 1000.0) <= 320.0
+                and (
+                    i - 1 == 0
+                    or ((groups[i - 1][0].start_sec - groups[i - 2][-1].end_sec) * 1000.0) >= 250.0
+                    or (
+                        word_line_indices is not None
+                        and word_line_indices.get(groups[i - 1][0].word_index, -1) != word_line_indices.get(groups[i - 2][0].word_index, -2)
+                    )
+                )
+            )
+            if prev_is_boundary or prev_is_same_dipped_pickup:
+                anchor_t = nxt_grp[0].tone
+                for n in grp:
+                    n.tone = anchor_t
+                if prev_is_same_dipped_pickup:
+                    for n in groups[i - 1]:
+                        n.tone = anchor_t
+
+    # --- Pass 2D (v3.9.8): Pitch-outlier & octave-fold guard on non-melismatic notes ---
+    # Catches sharp spikes/dips (e.g. "it" p=77 above "then" p=70, "toll" p=74 above tie p=70,
+    # "aside" '+' p=61, "you" p=61 before "lied" p=68, "it"/"up" p=58) while leaving melismas intact.
+    for i, grp in enumerate(groups):
+        if grp[0].word_index < 0:
+            continue
+        prev_t = groups[i - 1][-1].tone if i > 0 else None
+        next_t = groups[i + 1][0].tone if (i + 1) < len(groups) else None
+        nbrs = [t for t in (prev_t, next_t) if t is not None]
+        if not nbrs:
+            continue
+        med_nbr = float(np.median(nbrs))
+        for k, n in enumerate(grp):
+            dur_ms_n = (n.end_sec - n.start_sec) * 1000.0
+            diff_med = n.tone - med_nbr
+            # Octave-fold check (11-13 semitones off)
+            if abs(abs(diff_med) - 12.0) <= 1.0 and dur_ms_n <= 600.0:
+                n.tone = int(round(med_nbr))
+                continue
+            # Sharp upward spike on short/non-melismatic word or tie (>= +6st, <= 520ms)
+            if diff_med >= 6.0 and dur_ms_n <= 520.0 and (len(grp) <= 2 or n.lyric in ("+", "+~")):
+                n.tone = int(round(med_nbr))
+                continue
+            # Sharp downward drop on short pickup/tie (<= -6st, <= 520ms)
+            if diff_med <= -6.0 and dur_ms_n <= 520.0 and (len(grp) <= 2 or n.lyric in ("+", "+~")):
+                # Only clamp if neighbor is on same line (when line map is available)
+                same_ln_check = True
+                if word_line_indices is not None:
+                    wi_n = grp[0].word_index
+                    if i > 0 and word_line_indices.get(groups[i - 1][0].word_index, -1) == word_line_indices.get(wi_n, -2):
+                        same_ln_check = True
+                    elif (i + 1) < len(groups) and word_line_indices.get(groups[i + 1][0].word_index, -1) == word_line_indices.get(wi_n, -2):
+                        same_ln_check = True
+                    else:
+                        same_ln_check = False
+                if same_ln_check:
+                    n.tone = int(round(med_nbr))
+
+    # --- Pass 3: Phrase-aware fallback-note pitch direction fix, right-anchoring & choked post-rest rescue ---
+    _FALLBACK_FUNC_WORDS = frozenset({"a", "an", "the", "i", "i'm", "with", "in", "to", "of", "on", "for", "and", "but", "or"})
+    if fallback_word_indices:
+        for i, grp in enumerate(groups):
+            wi = grp[0].word_index
+            if wi < 0 or wi not in fallback_word_indices:
+                continue
+            gap_prev_ms = ((grp[0].start_sec - groups[i - 1][-1].end_sec) * 1000.0) if i > 0 else 9999.0
+            gap_next_ms = ((groups[i + 1][0].start_sec - grp[-1].end_sec) * 1000.0) if (i + 1) < len(groups) else 9999.0
+            prev_tone = groups[i - 1][-1].tone if i > 0 else None
+            next_tone = groups[i + 1][0].tone if (i + 1) < len(groups) else None
+            same_line_next = (
+                (i + 1) < len(groups)
+                and (
+                    word_line_indices is None
+                    or word_line_indices.get(wi, -1) == word_line_indices.get(groups[i + 1][0].word_index, -2)
+                )
+            )
+            # Phrase-aware pitch inheritance: ONLY inherit next_tone when next word is on the SAME lyric line and within 350ms
+            if (
+                next_tone is not None
+                and same_line_next
+                and gap_next_ms <= 350.0
+                and (prev_tone is None or (gap_prev_ms > 200.0 and gap_prev_ms > 2.0 * max(1.0, gap_next_ms)))
+            ):
+                for n in grp:
+                    n.tone = next_tone
+                # v3.9.6: Right-anchor short function-word fallback pickups flush against next word (eliminates "AYY ... street")
+                if len(grp) == 1 and grp[0].lyric.strip().lower() in _FALLBACK_FUNC_WORDS:
+                    cur_ms_fb = (grp[0].end_sec - grp[0].start_sec) * 1000.0
+                    if gap_next_ms >= 35.0 or cur_ms_fb > 210.0:
+                        tgt_dur_ms = min(180.0, max(120.0, cur_ms_fb))
+                        nxt_start_tick = groups[i + 1][0].position_tick
+                        tgt_ticks = max(30, time_axis.ms_to_ticks(tgt_dur_ms, at_tick=nxt_start_tick))
+                        new_start_tick = nxt_start_tick - tgt_ticks
+                        if i > 0:
+                            min_start_tick = groups[i - 1][-1].position_tick + groups[i - 1][-1].duration_tick + 20
+                            new_start_tick = max(new_start_tick, min_start_tick)
+                        if nxt_start_tick - new_start_tick >= 30:
+                            grp[0].position_tick = new_start_tick
+                            grp[0].duration_tick = nxt_start_tick - new_start_tick
+                            _sync_note_times(grp[0])
+            nbr_tones = [
+                groups[k][0].tone
+                for k in range(max(0, i - 4), min(len(groups), i + 5))
+                if k != i and groups[k][0].word_index >= 0 and groups[k][0].word_index not in fallback_word_indices
+            ]
+            if len(nbr_tones) >= 2:
+                loc_med = float(np.median(nbr_tones))
+                if abs(grp[0].tone - loc_med) > 5.0:
+                    cands = [t for t in (next_tone, prev_tone) if t is not None]
+                    if cands:
+                        best_t = min(cands, key=lambda t: abs(t - loc_med))
+                        for n in grp:
+                            n.tone = best_t
+            # v3.9.1: Mid-gap fallback island rescue (e.g. non-rhotic "heir" stranded in ~1.5s rest between "and" and "of").
+            # If a single-note fallback word sits isolated in a rest (gap_prev >= 450ms, gap_next >= 250ms),
+            # pull it left onto the preceding phrase—carving a long trailing '+~' hold off prev if present.
+            if i > 0 and len(grp) == 1 and gap_prev_ms >= 450.0 and gap_next_ms >= 250.0:
+                prev_grp = groups[i - 1]
+                prev_last = prev_grp[-1]
+                if len(prev_grp) >= 2 and prev_last.lyric == "+~" and ((prev_last.end_sec - prev_last.start_sec) * 1000.0) >= 350.0:
+                    # Hand the trailing '+~' hold directly to the stranded fallback word
+                    grp[0].position_tick = prev_last.position_tick
+                    grp[0].duration_tick = prev_last.duration_tick
+                    grp[0].tone = prev_last.tone
+                    _sync_note_times(grp[0])
+                    prev_grp.pop()
+                    continue
+                else:
+                    # Snap right after prev_grp's end so it closes the left phrase cleanly
+                    prev_end_tick = prev_last.position_tick + prev_last.duration_tick
+                    grp[0].position_tick = prev_end_tick
+                    grp[0].tone = prev_last.tone
+                    _sync_note_times(grp[0])
+                    continue
+
+            # Expand choked fallback stubs (<260ms) gently left into long silence (>600ms)
+            cur_ms = (grp[-1].end_sec - grp[0].start_sec) * 1000.0
+            if cur_ms < 260.0 and gap_prev_ms > 600.0:
+                add_ms = min(320.0 - cur_ms, gap_prev_ms - 300.0)
+                if add_ms >= 20.0:
+                    tk_shift = time_axis.ms_to_ticks(add_ms, at_tick=grp[0].position_tick)
+                    if i > 0:
+                        min_pos = groups[i - 1][-1].position_tick + groups[i - 1][-1].duration_tick + 20
+                        tk_shift = min(tk_shift, max(0, grp[0].position_tick - min_pos))
+                    if tk_shift > 0:
+                        grp[0].position_tick -= tk_shift
+                        grp[0].duration_tick += tk_shift
+                        _sync_note_times(grp[0])
+
+    # --- Pass 4: Bidirectional post-tail-attachment function-word overstretch cap ---
+    # 4A: Leading overstretched function word stealing from following crushed run ('but 880ms -> admit/that/i/was')
+    i = 0
+    while i < len(groups):
+        grp = groups[i]
+        if grp[0].word_index < 0:
+            i += 1
+            continue
+        tok = grp[0].lyric.lower().strip("'")
+        dur_ms = (grp[-1].end_sec - grp[0].start_sec) * 1000.0
+        if tok in _UNSTRESSED_FUNC_WORDS and dur_ms > 380.0:
+            cluster_end = i
+            crushed_cnt = 0
+            crushed_multi = False
+            for j in range(i + 1, min(len(groups), i + 6)):
+                if groups[j][0].word_index < 0:
+                    break
+                gap_j_ms = (groups[j][0].start_sec - groups[j - 1][-1].end_sec) * 1000.0
+                if gap_j_ms > 120.0:
+                    break
+                dj = (groups[j][-1].end_sec - groups[j][0].start_sec) * 1000.0
+                sj = max(1, word_syllables.get(groups[j][0].word_index, 1))
+                th_j, _ = _estimate_phoneme_density_floor_ms(groups[j][0].lyric, sj)
+                is_cr = dj < th_j
+                if is_cr:
+                    crushed_cnt += 1
+                    if sj >= 2 and dj < 140.0:
+                        crushed_multi = True
+                    cluster_end = j
+                elif crushed_cnt == 0 and j == i + 1 and dj < 260.0:
+                    cluster_end = j
+                else:
+                    break
+
+            if cluster_end > i and (crushed_cnt >= 2 or crushed_multi or (crushed_cnt >= 1 and dur_ms > 650.0)):
+                new_fn_ms = min(260.0, max(180.0, dur_ms * 0.34))
+                new_fn_ticks = max(20, time_axis.ms_to_ticks(new_fn_ms, at_tick=grp[0].position_tick))
+                cluster_end_tick = groups[cluster_end][-1].position_tick + groups[cluster_end][-1].duration_tick
+                new_fn_end_tick = grp[0].position_tick + new_fn_ticks
+                avail_ticks = cluster_end_tick - new_fn_end_tick
+                n_follow = cluster_end - i
+                if avail_ticks >= n_follow * max(20, time_axis.ms_to_ticks(110.0, at_tick=new_fn_end_tick)):
+                    core = grp[0]
+                    core.duration_tick = new_fn_ticks
+                    _sync_note_times(core)
+                    groups[i] = [core]
+                    weights = [max(1.0, float(word_syllables.get(groups[k][0].word_index, 1))) for k in range(i + 1, cluster_end + 1)]
+                    tot_w = sum(weights)
+                    t_cur = new_fn_end_tick
+                    for w_idx_rel, k in enumerate(range(i + 1, cluster_end + 1)):
+                        gk = groups[k]
+                        t_nxt = cluster_end_tick if w_idx_rel == len(weights) - 1 else (t_cur + int(round(avail_ticks * (weights[w_idx_rel] / tot_w))))
+                        span_t = max(20, t_nxt - t_cur)
+                        syl_k = max(1, word_syllables.get(gk[0].word_index, 1))
+                        base_n = gk[0]
+                        if syl_k >= 2 and span_t >= syl_k * max(15, time_axis.ms_to_ticks(50.0, at_tick=t_cur)):
+                            new_sub: List[AlignedNote] = []
+                            st_c = t_cur
+                            for s_i in range(syl_k):
+                                st_e = t_nxt if s_i == syl_k - 1 else (t_cur + int(round(span_t * ((s_i + 1) / float(syl_k)))))
+                                nn = AlignedNote(
+                                    position_tick=st_c,
+                                    duration_tick=max(15, st_e - st_c),
+                                    tone=base_n.tone,
+                                    lyric=base_n.lyric if s_i == 0 else "+",
+                                    start_sec=0.0,
+                                    end_sec=0.0,
+                                    word_index=base_n.word_index,
+                                    confidence=base_n.confidence,
+                                )
+                                _sync_note_times(nn)
+                                new_sub.append(nn)
+                                st_c = st_e
+                            groups[k] = new_sub
+                        else:
+                            base_n.position_tick = t_cur
+                            base_n.duration_tick = span_t
+                            _sync_note_times(base_n)
+                            groups[k] = [base_n]
+                        t_cur = t_nxt
+                    i = cluster_end + 1
+                    continue
+
+            # Runaway >1.35s single-syllable function word (e.g. 'that' 1893ms)
+            if dur_ms > 1350.0:
+                cap_ticks = max(20, time_axis.ms_to_ticks(520.0, at_tick=grp[0].position_tick))
+                core = grp[0]
+                core.duration_tick = cap_ticks
+                _sync_note_times(core)
+                groups[i] = [core]
+        i += 1
+
+    # 4B: Trailing overstretched function word stealing from preceding crushed monotone run
+    # (e.g. 'i 120 / am 120 / the 61 / son 140 -> and 949ms' on pitch 46)
+    for i in range(2, len(groups)):
+        grp = groups[i]
+        if grp[0].word_index < 0:
+            continue
+        tok = grp[0].lyric.lower().strip("'")
+        dur_ms = (grp[-1].end_sec - grp[0].start_sec) * 1000.0
+        if tok not in _UNSTRESSED_FUNC_WORDS or dur_ms < 620.0:
+            continue
+        cluster_start = i
+        crushed_cnt = 0
+        for j in range(i - 1, max(-1, i - 6), -1):
+            if groups[j][0].word_index < 0:
+                break
+            gap_j_ms = (groups[j + 1][0].start_sec - groups[j][-1].end_sec) * 1000.0
+            if gap_j_ms > 80.0:
+                break
+            if abs(groups[j][-1].tone - grp[0].tone) > 2:
+                break
+            dj = (groups[j][-1].end_sec - groups[j][0].start_sec) * 1000.0
+            sj = max(1, word_syllables.get(groups[j][0].word_index, 1))
+            th_j, _ = _estimate_phoneme_density_floor_ms(groups[j][0].lyric, sj)
+            if dj < th_j + 20.0:
+                crushed_cnt += 1
+                cluster_start = j
+            else:
+                break
+        if crushed_cnt >= 2 and cluster_start < i:
+            new_fn_ms = min(380.0, max(260.0, dur_ms * 0.42))
+            new_fn_ticks = max(20, time_axis.ms_to_ticks(new_fn_ms, at_tick=grp[0].position_tick))
+            fn_end_tick = grp[-1].position_tick + grp[-1].duration_tick
+            new_fn_start_tick = fn_end_tick - new_fn_ticks
+            cluster_start_tick = groups[cluster_start][0].position_tick
+            avail_ticks = new_fn_start_tick - cluster_start_tick
+            n_prev = i - cluster_start
+            if avail_ticks >= n_prev * max(20, time_axis.ms_to_ticks(130.0, at_tick=cluster_start_tick)):
+                # Weight preceding words by their phoneme-density target so content words ('son') get more than 'the'
+                weights = []
+                for k in range(cluster_start, i):
+                    sk = max(1, word_syllables.get(groups[k][0].word_index, 1))
+                    _, tgt_k = _estimate_phoneme_density_floor_ms(groups[k][0].lyric, sk)
+                    weights.append(tgt_k)
+                tot_w = sum(weights)
+                t_cur = cluster_start_tick
+                for w_rel, k in enumerate(range(cluster_start, i)):
+                    gk = groups[k]
+                    t_nxt = new_fn_start_tick if w_rel == len(weights) - 1 else (t_cur + int(round(avail_ticks * (weights[w_rel] / tot_w))))
+                    span_t = max(20, t_nxt - t_cur)
+                    base_n = gk[0]
+                    base_n.position_tick = t_cur
+                    base_n.duration_tick = span_t
+                    _sync_note_times(base_n)
+                    groups[k] = [base_n]
+                    t_cur = t_nxt
+                core = grp[0]
+                core.position_tick = new_fn_start_tick
+                core.duration_tick = new_fn_ticks
+                _sync_note_times(core)
+                groups[i] = [core]
+
+    # --- Pass 5: Phoneme-density-aware bidirectional elastic rebalancer (3 sweeps) ---
+    for _sweep in range(3):
+        for i, grp in enumerate(groups):
+            if grp[0].word_index < 0:
+                continue
+            syl = max(1, word_syllables.get(grp[0].word_index, 1))
+            thresh_ms, target_ms = _estimate_phoneme_density_floor_ms(grp[0].lyric, syl)
+            cur_ms = (grp[-1].end_sec - grp[0].start_sec) * 1000.0
+            if cur_ms >= thresh_ms:
+                continue
+            needed_ms = target_ms - cur_ms
+
+            # 5a. Expand left into silence first if preceded by a rest >35ms
+            gap_prev_ms = ((grp[0].start_sec - groups[i - 1][-1].end_sec) * 1000.0) if i > 0 else 9999.0
+            if gap_prev_ms > 35.0 and needed_ms > 0.0:
+                take_sil = min(needed_ms, gap_prev_ms - 25.0)
+                if take_sil >= 8.0:
+                    tk_shift = time_axis.ms_to_ticks(take_sil, at_tick=grp[0].position_tick)
+                    if i > 0:
+                        min_pos = groups[i - 1][-1].position_tick + groups[i - 1][-1].duration_tick + 10
+                        tk_shift = min(tk_shift, max(0, grp[0].position_tick - min_pos))
+                    if tk_shift > 0:
+                        grp[0].position_tick -= tk_shift
+                        grp[0].duration_tick += tk_shift
+                        _sync_note_times(grp[0])
+                        needed_ms = max(0.0, target_ms - (grp[-1].end_sec - grp[0].start_sec) * 1000.0)
+
+            # 5a-right. Expand right into silence if followed by a rest >35ms
+            gap_next_ms = ((groups[i + 1][0].start_sec - grp[-1].end_sec) * 1000.0) if (i + 1) < len(groups) else 9999.0
+            if gap_next_ms > 35.0 and needed_ms > 5.0:
+                take_sil_r = min(needed_ms, gap_next_ms - 25.0)
+                if take_sil_r >= 8.0:
+                    tk_ext = time_axis.ms_to_ticks(take_sil_r, at_tick=grp[-1].position_tick)
+                    if (i + 1) < len(groups):
+                        max_end = groups[i + 1][0].position_tick - 10
+                        tk_ext = min(tk_ext, max(0, max_end - (grp[-1].position_tick + grp[-1].duration_tick)))
+                    if tk_ext > 0:
+                        grp[-1].duration_tick += tk_ext
+                        _sync_note_times(grp[-1])
+                        needed_ms = max(0.0, target_ms - (grp[-1].end_sec - grp[0].start_sec) * 1000.0)
+
+            if needed_ms <= 5.0:
+                continue
+
+            # 5b. Borrow proportionally from left AND right touching neighbors above their own density floor
+            left_surp = 0.0
+            if i > 0 and groups[i - 1][0].word_index >= 0:
+                gp_ms = (grp[0].start_sec - groups[i - 1][-1].end_sec) * 1000.0
+                if -5.0 <= gp_ms <= 30.0:
+                    l_grp = groups[i - 1]
+                    l_tot = (l_grp[-1].end_sec - l_grp[0].start_sec) * 1000.0
+                    l_syl = max(1, word_syllables.get(l_grp[0].word_index, 1))
+                    l_floor, _ = _estimate_phoneme_density_floor_ms(l_grp[0].lyric, l_syl)
+                    l_bnd = (l_grp[-1].end_sec - l_grp[-1].start_sec) * 1000.0
+                    left_surp = max(0.0, min(l_tot - l_floor, l_bnd - 110.0, l_tot * 0.35))
+
+            right_surp = 0.0
+            if (i + 1) < len(groups) and groups[i + 1][0].word_index >= 0:
+                gn_ms = (groups[i + 1][0].start_sec - grp[-1].end_sec) * 1000.0
+                if -5.0 <= gn_ms <= 30.0:
+                    r_grp = groups[i + 1]
+                    r_tot = (r_grp[-1].end_sec - r_grp[0].start_sec) * 1000.0
+                    r_syl = max(1, word_syllables.get(r_grp[0].word_index, 1))
+                    r_floor, _ = _estimate_phoneme_density_floor_ms(r_grp[0].lyric, r_syl)
+                    r_bnd = (r_grp[0].end_sec - r_grp[0].start_sec) * 1000.0
+                    right_surp = max(0.0, min(r_tot - r_floor, r_bnd - 110.0, r_tot * 0.35))
+
+            tot_surp = left_surp + right_surp
+            if tot_surp < 8.0:
+                continue
+            borrow = min(needed_ms, tot_surp)
+            take_l = borrow * (left_surp / tot_surp) if left_surp > 0.0 else 0.0
+            take_r = borrow - take_l
+
+            if take_l >= 5.0:
+                tk_l = time_axis.ms_to_ticks(take_l, at_tick=grp[0].position_tick)
+                l_last = groups[i - 1][-1]
+                tk_l = min(tk_l, max(0, l_last.duration_tick - 20))
+                if tk_l > 0:
+                    l_last.duration_tick -= tk_l
+                    _sync_note_times(l_last)
+                    grp[0].position_tick = l_last.position_tick + l_last.duration_tick
+                    grp[0].duration_tick += tk_l
+                    _sync_note_times(grp[0])
+
+            if take_r >= 5.0:
+                tk_r = time_axis.ms_to_ticks(take_r, at_tick=grp[-1].position_tick)
+                r_first = groups[i + 1][0]
+                tk_r = min(tk_r, max(0, r_first.duration_tick - 20))
+                if tk_r > 0:
+                    grp[-1].duration_tick += tk_r
+                    _sync_note_times(grp[-1])
+                    r_first.position_tick += tk_r
+                    r_first.duration_tick -= tk_r
+                    _sync_note_times(r_first)
+
+            # Split previously crushed multi-syl word if it now has enough room
+            new_tot_ms = (grp[-1].end_sec - grp[0].start_sec) * 1000.0
+            if syl >= 2 and len(grp) == 1 and new_tot_ms >= 65.0 * syl:
+                base_n = grp[0]
+                t0 = base_n.position_tick
+                tot_t = base_n.duration_tick
+                new_sub = []
+                st_c = t0
+                for s_i in range(syl):
+                    st_e = (t0 + tot_t) if s_i == syl - 1 else (t0 + int(round(tot_t * ((s_i + 1) / float(syl)))))
+                    nn = AlignedNote(
+                        position_tick=st_c,
+                        duration_tick=max(15, st_e - st_c),
+                        tone=base_n.tone,
+                        lyric=base_n.lyric if s_i == 0 else "+",
+                        start_sec=0.0,
+                        end_sec=0.0,
+                        word_index=base_n.word_index,
+                        confidence=base_n.confidence,
+                    )
+                    _sync_note_times(nn)
+                    new_sub.append(nn)
+                    st_c = st_e
+                groups[i] = new_sub
+
+    # --- Pass 5B: Intra-word crushed-syllable equalizer ---
+    # If a multi-note word has a tiny <105ms syllable next to a >240ms syllable/tail, share up to 35ms
+    for grp in groups:
+        if grp[0].word_index < 0 or len(grp) < 2 or len(grp) >= 6:
+            continue
+        for k in range(len(grp)):
+            dk = (grp[k].end_sec - grp[k].start_sec) * 1000.0
+            if dk >= 105.0 or grp[k].lyric == "+~":
+                continue
+            need = 115.0 - dk
+            # Borrow from right neighbor inside the same word if it is long (>240ms) and touching
+            if k + 1 < len(grp):
+                dr = (grp[k + 1].end_sec - grp[k + 1].start_sec) * 1000.0
+                if dr > 240.0 and abs((grp[k + 1].start_sec - grp[k].end_sec) * 1000.0) <= 10.0:
+                    take = min(need, dr - 180.0, 35.0)
+                    if take >= 8.0:
+                        tk = time_axis.ms_to_ticks(take, at_tick=grp[k].position_tick)
+                        tk = min(tk, max(0, grp[k + 1].duration_tick - 20))
+                        if tk > 0:
+                            grp[k].duration_tick += tk
+                            _sync_note_times(grp[k])
+                            grp[k + 1].position_tick += tk
+                            grp[k + 1].duration_tick -= tk
+                            _sync_note_times(grp[k + 1])
+
+    # --- Pass 3B (v3.9.7): CMU stress guard (iambic prefix cap & trochaic onset expansion) ---
+    try:
+        from .stage3_syntax import get_word_stress_pattern
+    except Exception:
+        get_word_stress_pattern = None  # type: ignore
+
+    if get_word_stress_pattern is not None:
+        _wt = word_texts or {}
+        for i, grp in enumerate(groups):
+            wi = grp[0].word_index
+            if wi < 0 or len(grp) < 2:
+                continue
+            pat = get_word_stress_pattern(_wt.get(wi, grp[0].lyric))
+            if not pat:
+                continue
+            # Iambic (0-1, e.g. fa-CADE): cap unstressed syllable 1 if > 240ms and longer than syllable 2
+            if pat.startswith("01") and grp[1].lyric == "+":
+                g0_ms = (grp[0].end_sec - grp[0].start_sec) * 1000.0
+                g1_ms = (grp[1].end_sec - grp[1].start_sec) * 1000.0
+                if g0_ms > 240.0 and g0_ms > g1_ms:
+                    tgt_ms = max(140.0, min(220.0, g1_ms * 0.85))
+                    trim_ms = g0_ms - tgt_ms
+                    tk_trim = time_axis.ms_to_ticks(trim_ms, at_tick=grp[0].position_tick)
+                    if tk_trim > 0 and (grp[0].duration_tick - tk_trim) >= 35:
+                        grp[0].duration_tick -= tk_trim
+                        _sync_note_times(grp[0])
+                        grp[1].position_tick -= tk_trim
+                        grp[1].duration_tick += tk_trim
+                        _sync_note_times(grp[1])
+            # Trochaic (1-0, e.g. NEV-er): expand stressed syllable 1 if unstressed tail is >= 2.5x longer
+            elif pat.startswith("10") and grp[1].lyric == "+":
+                g0_ms = (grp[0].end_sec - grp[0].start_sec) * 1000.0
+                tail_ms = sum((n.end_sec - n.start_sec) * 1000.0 for n in grp[1:])
+                if tail_ms >= 2.5 * max(1.0, g0_ms) and (g0_ms + tail_ms) >= 500.0:
+                    tgt_ms = min(560.0, (g0_ms + tail_ms) * 0.42)
+                    add_ms = tgt_ms - g0_ms
+                    if add_ms >= 25.0:
+                        tk_add = time_axis.ms_to_ticks(add_ms, at_tick=grp[0].position_tick)
+                        tk_add = min(tk_add, max(0, grp[1].duration_tick - 45))
+                        if tk_add > 0:
+                            grp[0].duration_tick += tk_add
+                            _sync_note_times(grp[0])
+                            grp[1].position_tick += tk_add
+                            grp[1].duration_tick -= tk_add
+                            _sync_note_times(grp[1])
+
+    # --- Pass 3C (v3.9.7): Cross-word pre-hold content-word borrow ---
+    # When a short 1-syllable content word (e.g. "night", "day", "cheap") is < 180ms and sits
+    # flush against a long (>= 600ms) following word ("turns", "facade"), borrow 65ms from nxt_grp[0].
+    for i in range(len(groups) - 1):
+        grp = groups[i]
+        nxt_grp = groups[i + 1]
+        wi = grp[0].word_index
+        nwi = nxt_grp[0].word_index
+        if wi < 0 or nwi < 0 or len(grp) != 1:
+            continue
+        same_ln = (
+            word_line_indices is None
+            or word_line_indices.get(wi, -1) == word_line_indices.get(nwi, -2)
+        )
+        if not same_ln:
+            continue
+        tok = grp[0].lyric.strip().lower()
+        if tok in ("a", "an", "the", "i", "i'm", "in", "on", "at", "to", "of", "for", "and", "but", "or", "with"):
+            continue
+        cur_ms = (grp[0].end_sec - grp[0].start_sec) * 1000.0
+        gap_ms = (nxt_grp[0].start_sec - grp[0].end_sec) * 1000.0
+        nxt_tot_ms = (nxt_grp[-1].end_sec - nxt_grp[0].start_sec) * 1000.0
+        nxt0_ms = (nxt_grp[0].end_sec - nxt_grp[0].start_sec) * 1000.0
+        if cur_ms < 180.0 and -5.0 <= gap_ms <= 35.0 and nxt_tot_ms >= 600.0 and nxt0_ms >= 220.0:
+            borrow_ms = min(65.0, nxt0_ms - 180.0)
+            if borrow_ms >= 15.0:
+                tk_b = time_axis.ms_to_ticks(borrow_ms, at_tick=nxt_grp[0].position_tick)
+                if tk_b > 0 and (nxt_grp[0].duration_tick - tk_b) >= 45:
+                    grp[0].duration_tick += tk_b
+                    _sync_note_times(grp[0])
+                    nxt_grp[0].position_tick += tk_b
+                    nxt_grp[0].duration_tick -= tk_b
+                    _sync_note_times(nxt_grp[0])
+
+    # --- Pass 3D (v3.9.8): Minimum duration floor for squeezed single-note content words ---
+    # Guards words inside multi-word low-confidence drift runs (e.g. "below" 160ms, "it" 129ms)
+    # when an adjacent note has >= 350ms to spare.
+    _FUNC_SKIP = frozenset({"a", "an", "the", "i", "in", "on", "at", "to", "of", "for", "and", "but", "or", "it", "is"})
+    for i, grp in enumerate(groups):
+        wi = grp[0].word_index
+        if wi < 0 or len(grp) != 1:
+            continue
+        tok = grp[0].lyric.strip().lower()
+        if tok in _FUNC_SKIP or len(tok) < 3:
+            continue
+        dur_ms_g = (grp[0].end_sec - grp[0].start_sec) * 1000.0
+        if dur_ms_g < 190.0 and (i + 1) < len(groups):
+            nxt_g = groups[i + 1]
+            gap_ms_g = (nxt_g[0].start_sec - grp[0].end_sec) * 1000.0
+            nxt0_ms_g = (nxt_g[0].end_sec - nxt_g[0].start_sec) * 1000.0
+            if -5.0 <= gap_ms_g <= 30.0 and nxt0_ms_g >= 380.0:
+                add_g = min(65.0, nxt0_ms_g - 260.0)
+                if add_g >= 15.0:
+                    tk_g = time_axis.ms_to_ticks(add_g, at_tick=nxt_g[0].position_tick)
+                    if tk_g > 0 and (nxt_g[0].duration_tick - tk_g) >= 50:
+                        grp[0].duration_tick += tk_g
+                        _sync_note_times(grp[0])
+                        nxt_g[0].position_tick += tk_g
+                        nxt_g[0].duration_tick -= tk_g
+                        _sync_note_times(nxt_g[0])
+
+    # --- Pass 4 (v3.9.6): Line-boundary breath carve ---
+    # When a held phrase-ending note (>= 600ms) is glued (< 60ms gap) directly into the next lyric line
+    # (e.g. "again | a night turns"), trim 100ms off the tail for a clean breath reset.
+    if word_line_indices:
+        for i in range(len(groups) - 1):
+            g_cur = groups[i]
+            g_nxt = groups[i + 1]
+            wi = g_cur[0].word_index
+            nwi = g_nxt[0].word_index
+            if wi < 0 or nwi < 0:
+                continue
+            if word_line_indices.get(wi, -1) != word_line_indices.get(nwi, -2):
+                tail_n = g_cur[-1]
+                tail_ms = (tail_n.end_sec - tail_n.start_sec) * 1000.0
+                gap_ms = (g_nxt[0].start_sec - tail_n.end_sec) * 1000.0
+                if tail_ms >= 600.0 and -5.0 <= gap_ms < 60.0:
+                    trim_ms = 100.0 - max(0.0, gap_ms)
+                    tk_trim = time_axis.ms_to_ticks(trim_ms, at_tick=tail_n.position_tick + tail_n.duration_tick)
+                    if tk_trim > 0 and (tail_n.duration_tick - tk_trim) >= 60:
+                        tail_n.duration_tick -= tk_trim
+                        _sync_note_times(tail_n)
+
+    flat: List[AlignedNote] = []
+    for grp in groups:
+        flat.extend(grp)
+    return flat
 def cross_reference_lyrics_and_notes(
     raw_notes: List[RawNote],
     aligned_words: List[AlignedWord],
@@ -1559,9 +2799,17 @@ def cross_reference_lyrics_and_notes(
       - Guarantees strict monophonic non-overlapping tick boundaries.
     """
     aligned_words = _fix_orphan_line_start_words(aligned_words, raw_notes)
+    aligned_words = _fix_orphan_line_end_words(aligned_words, raw_notes)
+    from .stage3_syntax import fix_syntactic_phrase_boundaries
+    aligned_words, _syntax_rescued = fix_syntactic_phrase_boundaries(aligned_words, raw_notes, cfg)
+    aligned_words = _fix_function_word_overstretch(aligned_words)
     snap_ms = float(getattr(cfg, "game_boundary_snap_ms", 140.0))
     if getattr(cfg, "note_extractor", "heuristic") == "heuristic":
         snap_ms = min(snap_ms, 90.0)
+    # v3.8.9n: HubertFA provides 10ms singing-trained boundaries; keep note-boundary snap tight
+    # (40ms) so legacy 140ms MMS_FA snapping doesn't shove fast words late onto GAME pitch edges.
+    if any(bool(aw.syllable_spans) for aw in aligned_words):
+        snap_ms = min(snap_ms, 40.0)
     aligned_words = _snap_words_to_note_boundaries(
         raw_notes, aligned_words, snap_window_sec=snap_ms / 1000.0
     )
@@ -1715,6 +2963,7 @@ def cross_reference_lyrics_and_notes(
 
     aligned_notes: List[AlignedNote] = []
     flags: List[AlignmentFlag] = []
+    fallback_word_indices: set[int] = set()
 
     for aw in aligned_words:
         notes_for_word = sorted(word_to_notes[aw.word.index], key=lambda n: n.start_sec)
@@ -1768,6 +3017,7 @@ def cross_reference_lyrics_and_notes(
                     confidence=aw.confidence,
                 )
             )
+            fallback_word_indices.add(aw.word.index)
             flags.append(
                 AlignmentFlag(
                     bar=bar,
@@ -1781,19 +3031,19 @@ def cross_reference_lyrics_and_notes(
             continue
 
         use_real_syls = len(aw.syllable_spans) >= 2
-        syllable_budget = len(aw.syllable_spans) if use_real_syls else max(1, aw.word.syllables)
+        syllable_budget = max(len(aw.syllable_spans), max(1, aw.word.syllables)) if use_real_syls else max(1, aw.word.syllables)
 
-        # v3.8.0: When HubertFA provides exact per-syllable spans, split any single long note
-        # that spans multiple real acoustic syllables right at the syllable boundary so held
-        # vowels ("SEE-cret", "de-CEP-tion", "re-MEM-ber") land on exact acoustic timing.
+        # v3.8.9n: Split under-split multi-syllable words at HubertFA's acoustic syllable boundaries
+        # (40ms floor), and if still under-split (e.g. GAME merged 'com-pa' or 'ad-dic-ted' on one
+        # pitch), subdivide the longest note so every syllable gets its own '+' note.
         if use_real_syls and len(notes_for_word) < syllable_budget:
             expanded_notes: List[RawNote] = []
             for n in notes_for_word:
                 split_pts: List[float] = []
                 for s_idx_sp in range(1, len(aw.syllable_spans)):
                     sp_start = aw.syllable_spans[s_idx_sp][0]
-                    if (sp_start - n.start_sec) >= 0.055 and (n.end_sec - sp_start) >= 0.055:
-                        if not split_pts or (sp_start - split_pts[-1]) >= 0.055:
+                    if (sp_start - n.start_sec) >= 0.040 and (n.end_sec - sp_start) >= 0.040:
+                        if not split_pts or (sp_start - split_pts[-1]) >= 0.040:
                             split_pts.append(sp_start)
                 if not split_pts:
                     expanded_notes.append(n)
@@ -1810,36 +3060,58 @@ def cross_reference_lyrics_and_notes(
                         )
             notes_for_word = expanded_notes
 
-        if len(notes_for_word) > syllable_budget + 2:
-            flags.append(
-                AlignmentFlag(
-                    bar=bar,
-                    beat=beat,
-                    time_sec=round(aw.start_sec, 3),
-                    word=aw.word.display,
-                    confidence=round(aw.confidence, 3),
-                    reason=f"heavy_melisma_or_pitch_jitter ({len(notes_for_word)} notes for ~{syllable_budget} syl)",
-                )
+        # Guarantee multi-syllable words with enough total duration (>= 45ms/syl) aren't left
+        # crammed onto fewer notes than their syllables (fixes 'company', 'addicted', 'resignation').
+        while syllable_budget >= 2 and len(notes_for_word) < syllable_budget:
+            longest_idx = max(range(len(notes_for_word)), key=lambda k: notes_for_word[k].end_sec - notes_for_word[k].start_sec)
+            ln = notes_for_word[longest_idx]
+            ln_dur = ln.end_sec - ln.start_sec
+            if ln_dur < 0.090:
+                break
+            mid_t = ln.start_sec + 0.5 * ln_dur
+            notes_for_word = (
+                notes_for_word[:longest_idx]
+                + [
+                    RawNote(start_sec=ln.start_sec, end_sec=mid_t, midi_note=ln.midi_note, pitch_hz=ln.pitch_hz),
+                    RawNote(start_sec=mid_t, end_sec=ln.end_sec, midi_note=ln.midi_note, pitch_hz=ln.pitch_hz),
+                ]
+                + notes_for_word[longest_idx + 1 :]
             )
 
-        # Map each note to its true HubertFA syllable index when available
+        # v3.8.9o: Melisma & clipped-word flags are computed post-cleanup so report matches .svp 1:1.
+
+        # Map each note to its true HubertFA syllable index without ever skipping syllables
+        # (fixes 'together' getting 'together, +, -' instead of 'together, +, +').
         note_syl_indices: List[int] = []
         if use_real_syls:
-            cur_s = 0
-            for idx, n in enumerate(notes_for_word):
-                if idx == 0:
-                    note_syl_indices.append(0)
-                    continue
-                best_s = cur_s
-                best_ov = -1.0
-                for s_i in range(cur_s, len(aw.syllable_spans)):
-                    sp0, sp1 = aw.syllable_spans[s_i]
-                    ov = max(0.0, min(n.end_sec, sp1) - max(n.start_sec, sp0))
-                    if ov > best_ov:
-                        best_ov = ov
-                        best_s = s_i
-                cur_s = best_s
-                note_syl_indices.append(cur_s)
+            n_notes = len(notes_for_word)
+            if n_notes <= syllable_budget:
+                note_syl_indices = list(range(n_notes))
+            else:
+                cur_s = 0
+                for idx, n in enumerate(notes_for_word):
+                    if idx == 0:
+                        note_syl_indices.append(0)
+                        continue
+                    rem_notes = n_notes - idx
+                    rem_syls = (syllable_budget - 1) - cur_s
+                    if rem_syls >= rem_notes:
+                        # Must advance syllable on every remaining note to place all syllables
+                        cur_s = min(syllable_budget - 1, cur_s + 1)
+                        note_syl_indices.append(cur_s)
+                        continue
+                    best_s = cur_s
+                    best_ov = -1.0
+                    # Clamp jump to at most +1 syllable per note so no syllable is skipped
+                    max_s = min(len(aw.syllable_spans) - 1, cur_s + 1)
+                    for s_i in range(cur_s, max_s + 1):
+                        sp0, sp1 = aw.syllable_spans[s_i]
+                        ov = max(0.0, min(n.end_sec, sp1) - max(n.start_sec, sp0))
+                        if ov > best_ov:
+                            best_ov = ov
+                            best_s = s_i
+                    cur_s = best_s
+                    note_syl_indices.append(cur_s)
 
         # v3.8.3: For 2-syllable words spanning >= 3 notes where note 0 is a tiny lead-in scoop
         # (<= 160 ms) into a longer note (>= 250 ms), hold syllable 1 via '+~' across the scoop
@@ -1906,6 +3178,15 @@ def cross_reference_lyrics_and_notes(
             )
             if too_close:
                 continue
+            # v3.9.0: Choose natural held vowel ("oo"/"oh"/"a") based on pitch register & duration when auto_vowel is on
+            _adlib_vowel = cfg.adlib_lyric
+            if getattr(cfg, "adlib_auto_vowel", True):
+                if ad.midi_note >= 69 and dur_sec >= 0.45:
+                    _adlib_vowel = "oo"
+                elif ad.midi_note <= 55:
+                    _adlib_vowel = "oh"
+                else:
+                    _adlib_vowel = "a"
             s_tick = time_axis.sec_to_tick(ad.start_sec)
             min_t = _effective_min_ticks(time_axis, s_tick, cfg)
             e_tick = max(s_tick + min_t, time_axis.sec_to_tick(ad.end_sec))
@@ -1915,7 +3196,7 @@ def cross_reference_lyrics_and_notes(
                     position_tick=s_tick,
                     duration_tick=e_tick - s_tick,
                     tone=ad.midi_note,
-                    lyric=cfg.adlib_lyric,
+                    lyric=_adlib_vowel,
                     start_sec=ad.start_sec,
                     end_sec=ad.end_sec,
                     word_index=-1,
@@ -1927,7 +3208,7 @@ def cross_reference_lyrics_and_notes(
                     bar=bar,
                     beat=beat,
                     time_sec=round(ad.start_sec, 3),
-                    word=f"[ad-lib:{cfg.adlib_lyric}]",
+                    word=f"[ad-lib:{_adlib_vowel}]",
                     confidence=0.5,
                     reason="unlisted_adlib_retained",
                 )
@@ -2177,6 +3458,50 @@ def cross_reference_lyrics_and_notes(
                     note.start_sec = time_axis.tick_to_sec(new_tick)
     cleaned = _clamp_short_note_pitch_spikes(cleaned, cfg)
     cleaned = _bridge_legato_gaps(cleaned, time_axis, cfg)
+    word_line_indices = {aw.word.index: getattr(aw.word, "line_index", 0) for aw in aligned_words}
+    word_texts = {aw.word.index: (aw.word.display or aw.word.align_token or "").strip() for aw in aligned_words}
+    cleaned = _post_mapping_stage3b_cleanup(
+        cleaned,
+        word_syllables,
+        fallback_word_indices,
+        time_axis,
+        cfg,
+        word_line_indices=word_line_indices,
+        word_texts=word_texts,
+    )
+
+    # v3.8.9o: Compute melisma & clipped-word QA flags on the FINAL cleaned notes (1:1 with exported .svp)
+    final_groups: Dict[int, List[AlignedNote]] = {}
+    for n in cleaned:
+        if n.word_index >= 0:
+            final_groups.setdefault(n.word_index, []).append(n)
+    for w_idx, grp in final_groups.items():
+        syl_b = max(1, word_syllables.get(w_idx, 1))
+        bar, beat = time_axis.tick_to_bar_beat(grp[0].position_tick)
+        if len(grp) > syl_b + 2:
+            flags.append(
+                AlignmentFlag(
+                    bar=bar,
+                    beat=beat,
+                    time_sec=round(grp[0].start_sec, 3),
+                    word=grp[0].lyric,
+                    confidence=round(grp[0].confidence, 3),
+                    reason=f"heavy_melisma_or_pitch_jitter ({len(grp)} notes for ~{syl_b} syl)",
+                )
+            )
+        w_ms = (grp[-1].end_sec - grp[0].start_sec) * 1000.0
+        clip_th = 80.0 if syl_b == 1 else (70.0 * syl_b)
+        if w_ms < clip_th:
+            flags.append(
+                AlignmentFlag(
+                    bar=bar,
+                    beat=beat,
+                    time_sec=round(grp[0].start_sec, 3),
+                    word=grp[0].lyric,
+                    confidence=round(grp[0].confidence, 3),
+                    reason=f"clipped_or_rushed_word ({int(round(w_ms))}ms for ~{syl_b} syl)",
+                )
+            )
 
     # v3.8.8: Lyric / backing-ad-lib pileup sanity check — flag clusters of >= 3 tightly packed,
     # low-confidence words (where forced alignment crammed inaudible backing vocals/ad-libs into

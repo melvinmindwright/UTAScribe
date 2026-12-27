@@ -37,15 +37,19 @@ def search_lrclib_matches(query: str, timeout: float = 10.0) -> Tuple[str, Dict[
 
     matches: Dict[str, str] = {}
     for idx, item in enumerate(items):
+        synced = (item.get("syncedLyrics") or "").strip()
         plain = (item.get("plainLyrics") or "").strip()
-        if not plain:
+        has_synced = bool(synced and "[" in synced and ":" in synced)
+        chosen = synced if has_synced else plain
+        if not chosen:
             continue
         title = item.get("trackName") or item.get("name") or q
         artist = item.get("artistName") or "Unknown Artist"
         album = item.get("albumName") or ""
         dur = _fmt_dur(item.get("duration"))
-        label = f"{idx + 1}. {artist} — {title} ({dur})" + (f" [{album}]" if album else "")
-        matches[label] = plain
+        sync_tag = " [Synced LRC]" if has_synced else ""
+        label = f"{idx + 1}. {artist} — {title} ({dur})" + (f" [{album}]" if album else "") + sync_tag
+        matches[label] = chosen
         if len(matches) >= 12:
             break
 

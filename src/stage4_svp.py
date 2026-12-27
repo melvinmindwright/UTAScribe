@@ -23,6 +23,37 @@ def ticks_to_blicks(ticks: int, resolution: int = 480) -> int:
     return int(round(float(ticks) * (BLICKS_PER_QUARTER / float(resolution))))
 
 
+# v3.8.9o: SynthV Studio 2 Pro 2.3.0 English G2P safety maps
+# - Apostrophe-less g-dropped "-in" words trigger an iy->eh vowel-reduction bug in SV2 2.3.0
+#   ("believin" -> "beleven", "readin" -> "reddin"); normalizing to "-ing" fixes G2P cleanly.
+_SVP_GDROP_TO_ING: Dict[str, str] = {
+    "believin": "believing", "readin": "reading", "nothin": "nothing", "somethin": "something",
+    "leavin": "leaving", "feelin": "feeling", "breathin": "breathing", "shinin": "shining",
+    "drivin": "driving", "movin": "moving", "runnin": "running", "comin": "coming",
+    "goin": "going", "waitin": "waiting", "cryin": "crying", "tryin": "trying",
+    "dancin": "dancing", "singin": "singing", "talkin": "talking", "walkin": "walking",
+    "thinkin": "thinking", "lookin": "looking", "livin": "living", "lovin": "loving",
+    "givin": "giving", "makin": "making", "takin": "taking", "fallin": "falling",
+    "callin": "calling", "holdin": "holding", "tellin": "telling", "dreamin": "dreaming",
+    "screamin": "screaming", "bleedin": "bleeding", "burnin": "burning", "turnin": "turning",
+    "fightin": "fighting", "hidin": "hiding", "ridin": "riding", "slidin": "sliding",
+    "smilin": "smiling", "lyin": "lying", "dyin": "dying", "flyin": "flying",
+}
+
+# Explicit ARPAbet syllable overrides for informal contractions SynthV G2P mispronounces (e.g. "kinda" -> "kin-da")
+_SVP_INFORMAL_PHONEMES: Dict[str, Tuple[str, ...]] = {
+    "kinda": ("k ay n", "d ah"),
+    "wanna": ("w aa", "n ah"),
+    "gonna": ("g aa", "n ah"),
+    "gotta": ("g aa", "t ah"),
+    "outta": ("aw", "t ah"),
+    "sorta": ("s ao r", "t ah"),
+    "tryna": ("t r ay", "n ah"),
+    "lemme": ("l eh", "m iy"),
+    "gimme": ("g ih", "m iy"),
+}
+
+
 def map_openutau_lyric_to_svp(lyric: str) -> str:
     """Convert OpenUTAU EN-to-JA continuation markers to Synthesizer V syntax."""
     s = (lyric or "").strip()
@@ -30,6 +61,9 @@ def map_openutau_lyric_to_svp(lyric: str) -> str:
         return "-"  # Melisma / extend current syllable across pitch change
     if s == "+":
         return "+"  # Advance to next syllable of multi-syllable word
+    low = s.lower().rstrip("'")
+    if low in _SVP_GDROP_TO_ING:
+        return _SVP_GDROP_TO_ING[low]
     return s or "a"
 
 
@@ -58,6 +92,9 @@ def _build_svp_dict(
     expression_points: Optional[Dict[str, List[float]]] = None,
     singer_name: str = "",
     vocal_mode: str = "",
+    off_vocal_gain_db: float = -6.0,
+    backing_rel_path: Optional[str] = None,
+    backing_duration_sec: float = 0.0,
 ) -> dict:
     """Build a valid Synthesizer V Studio 2 AI (.svp, v146) JSON dictionary.
 
@@ -97,8 +134,36 @@ def _build_svp_dict(
             rebalanced[idx + 1][0] = p1 + new_d1
             rebalanced[idx + 1][1] = new_d2
 
+    # Precompute explicit ARPAbet phoneme overrides for informal contractions (e.g. "kinda")
+    note_phonemes: List[str] = [""] * len(rebalanced)
+    idx_p = 0
+    while idx_p < len(rebalanced):
+        raw_l = (rebalanced[idx_p][3] or "").strip().lower()
+        if raw_l in _SVP_INFORMAL_PHONEMES:
+            syl_phs = _SVP_INFORMAL_PHONEMES[raw_l]
+            # Collect syllable-onset indices for this word (note 0 + any '+' continuations)
+            syl_note_idxs = [idx_p]
+            j_p = idx_p + 1
+            while j_p < len(rebalanced) and (rebalanced[j_p][3] or "").strip() in ("+", "+~", "-"):
+                if (rebalanced[j_p][3] or "").strip() == "+":
+                    syl_note_idxs.append(j_p)
+                j_p += 1
+            if len(syl_note_idxs) == len(syl_phs):
+                for ni, ph_str in zip(syl_note_idxs, syl_phs):
+                    note_phonemes[ni] = ph_str
+            elif len(syl_note_idxs) == 1:
+                note_phonemes[idx_p] = " ".join(syl_phs)
+            idx_p = j_p
+            continue
+        # v3.9.3: Held "to" (>= 170ms) uses full vowel "t uw" ("too") instead of reduced "t ah" ("tuh")
+        if raw_l == "to" and ticks_per_ms > 0.0:
+            dur_ms_to = rebalanced[idx_p][1] / ticks_per_ms
+            if dur_ms_to >= 170.0:
+                note_phonemes[idx_p] = "t uw"
+        idx_p += 1
+
     svp_notes = []
-    for pos_tick, dur_tick, tone, lyric in rebalanced:
+    for n_i, (pos_tick, dur_tick, tone, lyric) in enumerate(rebalanced):
         onset_b = ticks_to_blicks(pos_tick, resolution)
         dur_b = max(ticks_to_blicks(15, resolution), ticks_to_blicks(dur_tick, resolution))
         svp_notes.append(
@@ -107,7 +172,7 @@ def _build_svp_dict(
                 "onset": onset_b,
                 "duration": dur_b,
                 "lyrics": map_openutau_lyric_to_svp(lyric),
-                "phonemes": "",
+                "phonemes": note_phonemes[n_i],
                 "accent": "",
                 "pitch": int(tone),
                 "detune": 0,
@@ -144,12 +209,12 @@ def _build_svp_dict(
 
     tracks = [
         {
-            "name": "Lead Vocal (UTAScribe v3.0)",
+            "name": "Lead Vocal (UTAScribe v3.9)",
             "dispColor": "ff4fa3ff",
             "dispOrder": 0,
             "renderEnabled": True,
             "mixer": {
-                "gainDecibel": 0.0,
+                "gainDecibel": 2.5,
                 "pan": 0.0,
                 "mute": False,
                 "solo": False,
@@ -193,7 +258,7 @@ def _build_svp_dict(
                 "dispOrder": 1,
                 "renderEnabled": False,
                 "mixer": {
-                    "gainDecibel": -3.0,
+                    "gainDecibel": round(float(off_vocal_gain_db), 2),
                     "pan": 0.0,
                     "mute": False,
                     "solo": False,
@@ -213,6 +278,50 @@ def _build_svp_dict(
                     "audio": {
                         "filename": off_vocal_rel_path.replace("\\", "/"),
                         "duration": round(float(off_vocal_duration_sec), 3),
+                    },
+                    "database": {
+                        "name": "",
+                        "language": "",
+                        "phoneset": "",
+                        "languageOverride": "",
+                        "phonesetOverride": "",
+                    },
+                    "dictionary": "",
+                    "voice": {},
+                },
+                "groups": [],
+            }
+        )
+
+    if backing_rel_path:
+        back_uuid = str(uuid.uuid4())
+        tracks.append(
+            {
+                "name": "Backing Vocals (RoFormer)",
+                "dispColor": "ffba7cff",
+                "dispOrder": len(tracks),
+                "renderEnabled": False,
+                "mixer": {
+                    "gainDecibel": round(float(off_vocal_gain_db) - 1.5, 2),
+                    "pan": 0.0,
+                    "mute": True,
+                    "solo": False,
+                    "display": True,
+                },
+                "mainGroup": {
+                    "name": "main",
+                    "uuid": back_uuid,
+                    "parameters": _empty_parameters(),
+                    "notes": [],
+                },
+                "mainRef": {
+                    "groupID": back_uuid,
+                    "blickOffset": 0,
+                    "pitchOffset": 0,
+                    "isInstrumental": True,
+                    "audio": {
+                        "filename": backing_rel_path.replace("\\", "/"),
+                        "duration": round(float(backing_duration_sec), 3),
                     },
                     "database": {
                         "name": "",
@@ -261,6 +370,9 @@ def write_svp(
     off_vocal_duration_ms: float = 0.0,
     include_pitch_delta: Optional[bool] = None,
     expression_points: Optional[Dict[str, List[float]]] = None,
+    off_vocal_lufs: Optional[float] = None,
+    backing_vocals_wav: Optional[Path] = None,
+    backing_vocals_duration_ms: float = 0.0,
 ) -> Path:
     """Serialize a native Synthesizer V Studio 2 (.svp) JSON project file."""
     tempos = [(int(t.position_tick), float(t.bpm)) for t in time_axis.tempos]
@@ -273,6 +385,20 @@ def write_svp(
     if off_vocal_wav is not None and off_vocal_wav.exists():
         # Use resolved absolute forward-slash path so SynthV Studio 2 always loads off_vocal.wav immediately
         rel_audio = str(off_vocal_wav.resolve()).replace("\\", "/")
+
+    # v3.9.0: Dynamic per-song mix calibration from off_vocal integrated LUFS
+    off_gain_db = -6.0
+    if getattr(cfg, "enable_dynamic_mix_calibration", True) and off_vocal_lufs is not None and off_vocal_lufs > -60.0:
+        target_lufs = float(getattr(cfg, "svp_target_off_vocal_lufs", -18.0))
+        off_gain_db = max(-14.0, min(0.0, target_lufs - float(off_vocal_lufs)))
+
+    backing_rel = None
+    if (
+        getattr(cfg, "export_backing_track", True)
+        and backing_vocals_wav is not None
+        and backing_vocals_wav.exists()
+    ):
+        backing_rel = str(backing_vocals_wav.resolve()).replace("\\", "/")
 
     use_pitch = cfg.svp_include_pitch_delta if include_pitch_delta is None else bool(include_pitch_delta)
     svp_obj = _build_svp_dict(
@@ -288,6 +414,9 @@ def write_svp(
         expression_points=expression_points,
         singer_name=getattr(cfg, "svp_default_singer", ""),
         vocal_mode=getattr(cfg, "svp_vocal_mode", ""),
+        off_vocal_gain_db=off_gain_db,
+        backing_rel_path=backing_rel,
+        backing_duration_sec=backing_vocals_duration_ms / 1000.0,
     )
 
     output_svp.parent.mkdir(parents=True, exist_ok=True)

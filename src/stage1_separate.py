@@ -17,6 +17,7 @@ class SeparationOutputs:
     lead_dry_wav: Path
     raw_vocals_wav: Optional[Path] = None
     lead_align_wav: Optional[Path] = None
+    backing_vocals_wav: Optional[Path] = None
 
 
 def _rms_db(wav_path: Path) -> float:
@@ -33,6 +34,55 @@ def _rms_db(wav_path: Path) -> float:
         return float(20.0 * np.log10(rms))
     except Exception:
         return -120.0
+
+
+
+def measure_integrated_lufs(wav_path: Path) -> float:
+    """v3.9.0: Estimate integrated loudness (LUFS) using ITU-R BS.1770 K-weighting approximation.
+
+    Falls back to RMS dBFS if scipy is unavailable. Returns -70.0 for silent/missing files.
+    """
+    if not wav_path or not wav_path.exists():
+        return -70.0
+    try:
+        import soundfile as sf
+
+        data, sr = sf.read(str(wav_path), dtype="float32", always_2d=True)
+        if data.size == 0:
+            return -70.0
+        try:
+            from scipy.signal import butter, sosfilt
+
+            nyq = 0.5 * float(sr)
+            hp_norm = max(0.001, min(0.45, 60.0 / nyq))
+            sos_hp = butter(2, hp_norm, btype="highpass", output="sos")
+            weighted = sosfilt(sos_hp, data, axis=0)
+        except Exception:
+            weighted = data
+        block_len = max(1, int(round(0.4 * sr)))
+        hop = max(1, block_len // 4)
+        n_frames = weighted.shape[0]
+        if n_frames < block_len:
+            ms = float(np.mean(weighted ** 2))
+            return float(-0.691 + 10.0 * np.log10(max(ms, 1e-10)))
+        energies = []
+        for start in range(0, n_frames - block_len + 1, hop):
+            seg = weighted[start : start + block_len]
+            ms = float(np.sum(np.mean(seg ** 2, axis=0)))
+            if ms > 1e-10:
+                l_blk = -0.691 + 10.0 * np.log10(ms)
+                if l_blk > -70.0:
+                    energies.append((l_blk, ms))
+        if not energies:
+            return -70.0
+        ungated_l = -0.691 + 10.0 * np.log10(float(np.mean([e[1] for e in energies])))
+        rel_gate = ungated_l - 10.0
+        gated_ms = [e[1] for e in energies if e[0] >= rel_gate]
+        if not gated_ms:
+            return float(ungated_l)
+        return float(-0.691 + 10.0 * np.log10(float(np.mean(gated_ms))))
+    except Exception:
+        return _rms_db(wav_path)
 
 
 def _pick_stem(paths: List[str], keywords: tuple[str, ...], exclude: tuple[str, ...] = ()) -> Optional[Path]:
@@ -278,11 +328,13 @@ def separate_and_clean_vocals(
                 cached_align = build_consonant_preserved_vocal(
                     lead_dry_target, donor, lead_align_target, mix=cfg.consonant_restore_mix
                 )
+        cached_backing = work_dir / "backing_vocals.wav"
         return SeparationOutputs(
             off_vocal_wav=off_vocal_target,
             lead_dry_wav=lead_dry_target,
             raw_vocals_wav=cached_raw,
             lead_align_wav=cached_align,
+            backing_vocals_wav=cached_backing if cached_backing.exists() else None,
         )
 
     from audio_separator.separator import Separator
@@ -345,12 +397,17 @@ def separate_and_clean_vocals(
             else:
                 print(f"[Stage 1B] Warning: karaoke lead stem silent or missing ({kara_paths}); keeping Step 1A vocal.")
 
+        backing_vocals_target = work_dir / "backing_vocals.wav"
+        backing_stem = _pick_stem(
+            kara_paths,
+            ("(instrumental)", "instrumental", "backing", "other"),
+            exclude=("(vocals)", "lead"),
+        )
+        if backing_stem is not None and _rms_db(backing_stem) > -65.0:
+            shutil.copy2(backing_stem, backing_vocals_target)
+            print(f"          Saved separated backing-vocal stem: backing_vocals.wav ({_rms_db(backing_vocals_target):.1f} dBFS)")
+
         if cfg.keep_backing_in_off_vocal and off_vocal_target.exists():
-            backing_stem = _pick_stem(
-                kara_paths,
-                ("(instrumental)", "instrumental", "backing", "other"),
-                exclude=("(vocals)", "lead"),
-            )
             if backing_stem is not None and _rms_db(backing_stem) > -65.0:
                 import soundfile as sf
 
@@ -419,9 +476,11 @@ def separate_and_clean_vocals(
             )
 
     stamp_file.write_text(f"v3.0-{mode_tag}", encoding="utf-8")
+    final_backing = work_dir / "backing_vocals.wav"
     return SeparationOutputs(
         off_vocal_wav=off_vocal_target,
         lead_dry_wav=lead_dry_target,
         raw_vocals_wav=raw_vocals_clean,
         lead_align_wav=align_vocal,
+        backing_vocals_wav=final_backing if final_backing.exists() else None,
     )

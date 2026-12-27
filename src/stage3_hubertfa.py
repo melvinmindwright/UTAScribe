@@ -706,8 +706,11 @@ def _compute_neural_vowel_pcenter(
     w1: float,
     phoneme_spans: List[Tuple[str, float, float]],
 ) -> Tuple[float, bool]:
-    """Shift consonant-initial word start slightly toward HubertFA's detected vowel nucleus."""
-    if not phoneme_spans or (w1 - w0) < 0.09:
+    """v3.8.9p: Gentle vowel P-center nudge ONLY on long words (>=280ms).
+    Short/fast consonant-heavy words (<280ms) keep 100% of their acoustic onset so
+    SynthV never gets starved of consonant articulation time.
+    """
+    if not phoneme_spans or (w1 - w0) < 0.28:
         return w0, False
     first_ph = phoneme_spans[0][0]
     if first_ph in _ARPABET_VOWELS:
@@ -720,12 +723,237 @@ def _compute_neural_vowel_pcenter(
     if first_vowel_t0 is None:
         return w0, False
     lead_dur = first_vowel_t0 - w0
-    if 0.025 <= lead_dur <= 0.115:
-        shift = min(0.055, 0.55 * lead_dur)
+    if 0.030 <= lead_dur <= 0.115:
+        shift = min(0.032, 0.35 * lead_dur)
         new_w0 = w0 + shift
-        if (w1 - new_w0) >= 0.065:
+        if (w1 - new_w0) >= 0.22:
             return new_w0, True
     return w0, False
+
+
+def _compute_vocal_rms_envelope(
+    mono: np.ndarray,
+    sr: int,
+    hop_sec: float = 0.02,
+) -> Tuple[np.ndarray, float, float]:
+    """Compute a fast 20ms-hop smoothed RMS envelope and silence threshold from the dry vocal stem."""
+    hop = max(1, int(round(sr * hop_sec)))
+    n_frames = max(1, len(mono) // hop)
+    trimmed = mono[: n_frames * hop].reshape(n_frames, hop)
+    rms = np.sqrt(np.mean(trimmed * trimmed, axis=1) + 1e-12).astype(np.float32)
+    # 5-frame (~100ms) moving average for stable silence-valley detection
+    if len(rms) >= 5:
+        kernel = np.ones(5, dtype=np.float32) / 5.0
+        rms_smooth = np.convolve(rms, kernel, mode="same")
+    else:
+        rms_smooth = rms
+    p95 = float(np.percentile(rms_smooth, 95)) if len(rms_smooth) else 0.0
+    sil_thresh = max(1e-4, p95 * 0.08)
+    return rms_smooth, hop / float(sr), sil_thresh
+
+
+def _max_silence_near(
+    rms_env: np.ndarray,
+    frame_sec: float,
+    sil_thresh: float,
+    t_lo: float,
+    t_hi: float,
+) -> float:
+    """Return the longest contiguous silence duration (sec) inside [t_lo, t_hi]."""
+    if len(rms_env) == 0 or t_hi <= t_lo:
+        return 0.0
+    i0 = max(0, int(round(t_lo / frame_sec)))
+    i1 = min(len(rms_env), int(round(t_hi / frame_sec)))
+    if i1 <= i0:
+        return 0.0
+    is_sil = rms_env[i0:i1] <= sil_thresh
+    best = 0
+    run = 0
+    for v in is_sil:
+        if v:
+            run += 1
+            if run > best:
+                best = run
+        else:
+            run = 0
+    return best * frame_sec
+
+
+def _find_silence_valley(
+    rms_env: np.ndarray,
+    frame_sec: float,
+    t_target: float,
+    t_lo: float,
+    t_hi: float,
+) -> float:
+    """Snap a section boundary to the quietest vocal energy valley inside [t_lo, t_hi]."""
+    if len(rms_env) == 0 or t_hi <= t_lo:
+        return float(t_target)
+    i0 = max(0, int(round(t_lo / frame_sec)))
+    i1 = min(len(rms_env), int(round(t_hi / frame_sec)))
+    if i1 <= i0:
+        return float(t_target)
+    seg = rms_env[i0:i1]
+    times = (np.arange(i0, i1, dtype=np.float32) + 0.5) * frame_sec
+    # Gentle proximity tie-breaker so wide silent gaps pick a quiet point close to t_target
+    score = seg * (1.0 + 0.15 * np.abs(times - float(t_target)))
+    best_idx = int(np.argmin(score))
+    return float(times[best_idx])
+
+
+def _build_lrc_line_windows(
+    words: List[LyricWord],
+    total_dur: float,
+    max_window_sec: float = 13.5,
+    rough_words: Optional[List[AlignedWord]] = None,
+    vocal_mono: Optional[np.ndarray] = None,
+    vocal_sr: int = 44100,
+) -> Optional[Tuple[List[Tuple[List[int], float, float]], float]]:
+    """If >=60% of lyric lines carry synced LRC timestamps, auto-calibrate global LRC offset
+    against high-confidence MMS_FA anchors, group consecutive tight LRC lines into continuous
+    multi-line sung sections (~6-13.5s, splitting only at real vocal pauses/gaps), and snap
+    strictly non-overlapping section boundaries to acoustic silence valleys in the dry vocal stem.
+
+    Returns (windows, calibrated_offset_sec) or None when plain text has insufficient LRC tags."""
+    if not words:
+        return None
+    lines: List[Tuple[int, Optional[float], List[int]]] = []
+    cur_li = words[0].line_index
+    cur_ts = getattr(words[0], "line_start_sec", None)
+    cur_idxs: List[int] = [0]
+    for i in range(1, len(words)):
+        li = words[i].line_index
+        if li != cur_li:
+            lines.append((cur_li, cur_ts, cur_idxs))
+            cur_li = li
+            cur_ts = getattr(words[i], "line_start_sec", None)
+            cur_idxs = [i]
+        else:
+            cur_idxs.append(i)
+    lines.append((cur_li, cur_ts, cur_idxs))
+
+    n_timed = sum(1 for _, ts, _ in lines if ts is not None)
+    if len(lines) < 2 or (n_timed / float(len(lines))) < 0.60:
+        return None
+
+    # 1. Auto-calibrate global LRC offset using high-confidence MMS_FA line-start anchors
+    lrc_offset = 0.0
+    if rough_words is not None and len(rough_words) == len(words):
+        deltas: List[float] = []
+        for _, ts, idxs in lines:
+            if ts is None or not idxs:
+                continue
+            rw0 = rough_words[idxs[0]]
+            if rw0.confidence >= 0.40:
+                d = float(rw0.start_sec) - float(ts)
+                if abs(d) <= 4.0:
+                    deltas.append(d)
+        if len(deltas) >= 4:
+            lrc_offset = float(np.median(deltas))
+
+    # Shift timed lines by lrc_offset and fill any missing timestamps monotonically
+    ts_list: List[Optional[float]] = [
+        (max(0.0, min(total_dur, float(ts) + lrc_offset)) if ts is not None else None)
+        for _, ts, _ in lines
+    ]
+    for idx in range(len(ts_list)):
+        if ts_list[idx] is None:
+            prev_t = next((ts_list[j] for j in range(idx - 1, -1, -1) if ts_list[j] is not None), 0.0)
+            next_t = next((ts_list[j] for j in range(idx + 1, len(ts_list)) if ts_list[j] is not None), total_dur)
+            ts_list[idx] = 0.5 * (prev_t + next_t)
+    t_cal = [float(t) for t in ts_list]
+
+    # 2. Compute vocal RMS envelope (if vocal audio provided) for acoustic pause & valley snapping
+    has_env = vocal_mono is not None and len(vocal_mono) > 0
+    if has_env:
+        rms_env, frame_sec, sil_thresh = _compute_vocal_rms_envelope(vocal_mono, vocal_sr)
+    else:
+        rms_env, frame_sec, sil_thresh = np.array([], dtype=np.float32), 0.02, 1e-4
+
+    # 3. Group consecutive LRC lines into multi-line sung sections (never cutting tight back-to-back lines)
+    sections: List[List[int]] = [[0]]  # each element is a list of line indices into `lines`
+    for k in range(1, len(lines)):
+        cur_sec = sections[-1]
+        sec_start_t = t_cal[cur_sec[0]]
+        sec_words = sum(len(lines[li][2]) for li in cur_sec)
+        next_words = len(lines[k][2])
+        next_end_t = t_cal[k + 1] if (k + 1) < len(lines) else min(total_dur, t_cal[k] + max(3.5, 0.65 * next_words + 2.0))
+        projected_span = next_end_t - sec_start_t
+        cur_span = t_cal[k] - sec_start_t
+        prev_line_gap = t_cal[k] - t_cal[k - 1]
+
+        # Check actual vocal silence right before line k
+        pause_before_k = (
+            _max_silence_near(rms_env, frame_sec, sil_thresh, max(0.0, t_cal[k] - 1.4), min(total_dur, t_cal[k] + 0.35))
+            if has_env
+            else (1.8 if prev_line_gap >= 7.5 else (0.5 if prev_line_gap >= 5.0 else 0.0))
+        )
+
+        # Split only on: (a) long instrumental pause (>=1.5s silence), (b) section cap (>13.5s or >28 words),
+        # or (c) comfortable section (>=5.5s) followed by a genuine vocal breath/pause (>=0.32s)
+        hard_split = (
+            pause_before_k >= 1.50
+            or projected_span > max_window_sec
+            or (sec_words + next_words) > 28
+        )
+        soft_split = (cur_span >= 5.5 and pause_before_k >= 0.32)
+        if hard_split or soft_split:
+            sections.append([k])
+        else:
+            cur_sec.append(k)
+
+    # 4. Compute strictly non-overlapping, silence-valley-snapped [c_start, c_end] for each section
+    n_sec = len(sections)
+    split_points: List[float] = []
+    for m in range(n_sec - 1):
+        prev_last_line = sections[m][-1]
+        next_first_line = sections[m + 1][0]
+        t_boundary = t_cal[next_first_line]
+        # Keep search inside (prev_last_line + 0.4s, next_next_line - 0.3s) so we never cross adjacent lines
+        lo = max(t_cal[prev_last_line] + 0.40, t_boundary - 1.00)
+        hi_limit = t_cal[next_first_line + 1] - 0.30 if (next_first_line + 1) < len(lines) else total_dur
+        hi = min(total_dur, hi_limit, t_boundary + 0.80)
+        if has_env and hi > lo + 0.05:
+            t_split = _find_silence_valley(rms_env, frame_sec, t_boundary, lo, hi)
+        else:
+            t_split = t_boundary
+        split_points.append(t_split)
+
+    windows: List[Tuple[List[int], float, float]] = []
+    for m, sec_line_idxs in enumerate(sections):
+        w_idxs: List[int] = []
+        for li in sec_line_idxs:
+            w_idxs.extend(lines[li][2])
+        first_li = sec_line_idxs[0]
+        last_li = sec_line_idxs[-1]
+        t_first = t_cal[first_li]
+        t_last = t_cal[last_li]
+
+        if m == 0:
+            c_start = max(0.0, t_first - 0.85)
+        else:
+            # Never start before previous section's split point (strictly non-overlapping!)
+            c_start = max(split_points[m - 1], t_first - 0.90)
+
+        # Estimate a generous upper bound for the last line so Viterbi doesn't wander into 20s instrumental breaks
+        last_line_words = len(lines[last_li][2])
+        est_tail = max(4.5, 0.70 * last_line_words + 2.8)
+        tail_cap = min(total_dur, t_last + est_tail)
+
+        if m == n_sec - 1:
+            c_end = min(total_dur, max(tail_cap, t_last + 3.5))
+        else:
+            c_end = min(split_points[m], tail_cap)
+
+        # Safety floor if two sections had identical timestamps
+        if c_end < c_start + 0.25:
+            c_end = min(total_dur, c_start + max(1.2, 0.30 * len(w_idxs)))
+            if m < n_sec - 1:
+                split_points[m] = max(split_points[m], c_end)
+
+        windows.append((w_idxs, float(c_start), float(c_end)))
+
+    return (windows, lrc_offset) if windows else None
 
 
 def _group_rough_words_into_phrases(
@@ -734,11 +962,8 @@ def _group_rough_words_into_phrases(
     max_phrase_sec: float = 10.5,
     held_note_split_sec: float = 1.65,
 ) -> List[List[int]]:
-    """Group rough MMS_FA word indices into tight sung phrases (<= 7.5s) for HubertFA.
-
-    Splits on breath gaps (>= 0.28s) OR right after a sustained held word (>= 0.85s) so
-    HubertFA cannot pull the next line's opening word early into a 2-second held vowel tail.
-    """
+    """Group rough MMS_FA word indices into natural sung phrases and merge stranded low-conf
+    single-word orphans into their real line's phrase so HubertFA sees full line context."""
     if not rough_words:
         return []
     phrases: List[List[int]] = [[0]]
@@ -753,7 +978,32 @@ def _group_rough_words_into_phrases(
             p_start = rough_words[i].start_sec
         else:
             phrases[-1].append(i)
-    return phrases
+
+    # v3.8.9l: Merge any isolated 1-word low-confidence orphan phrase (e.g. stranded "but" or "rough")
+    # with its adjacent phrase (preferring same-line neighbor, else forward for line-starts) so HubertFA
+    # aligns it together with its real phrase instead of inside an empty silence slice.
+    merged: List[List[int]] = []
+    idx = 0
+    while idx < len(phrases):
+        cur = phrases[idx]
+        if len(cur) == 1 and rough_words[cur[0]].confidence < 0.25:
+            wi = cur[0]
+            cur_li = getattr(rough_words[wi].word, "line_index", 0)
+            prev_li = getattr(rough_words[merged[-1][-1]].word, "line_index", -1) if merged else -1
+            next_li = getattr(rough_words[phrases[idx + 1][0]].word, "line_index", -2) if (idx + 1) < len(phrases) else -2
+            if merged and cur_li == prev_li and (rough_words[wi].end_sec - rough_words[merged[-1][0]].start_sec) <= 13.5:
+                merged[-1] = merged[-1] + cur
+                idx += 1
+                continue
+            if (idx + 1) < len(phrases) and (cur_li == next_li or cur_li != prev_li):
+                nxt = phrases[idx + 1]
+                if (rough_words[nxt[-1]].end_sec - rough_words[wi].start_sec) <= 13.5:
+                    merged.append(cur + nxt)
+                    idx += 2
+                    continue
+        merged.append(cur)
+        idx += 1
+    return merged
 
 
 def run_hubertfa_lyric_alignment(
@@ -801,23 +1051,39 @@ def run_hubertfa_lyric_alignment(
         wav_16k_full = wav_t
     total_dur = len(wav_44k_full) / float(sr_target)
 
-    phrases = _group_rough_words_into_phrases(rough_words)
-    print(f"[Stage 3 - HubertFA] Aligning {len(words)} words across {len(phrases)} sung phrase(s)...")
+    lrc_res = _build_lrc_line_windows(
+        words,
+        total_dur,
+        rough_words=rough_words,
+        vocal_mono=mono,
+        vocal_sr=sr_in,
+    )
+    using_lrc = lrc_res is not None
+    if using_lrc:
+        phrase_windows, lrc_offset = lrc_res
+        print(
+            f"[Stage 3 - HubertFA] Synced LRC section mode active (offset={lrc_offset:+.2f}s): "
+            f"aligning {len(words)} words across {len(phrase_windows)} silence-snapped section(s)..."
+        )
+    else:
+        phrases = _group_rough_words_into_phrases(rough_words)
+        phrase_windows = []
+        for w_indices in phrases:
+            prev_end = rough_words[w_indices[0] - 1].end_sec if w_indices[0] > 0 else 0.0
+            next_start = rough_words[w_indices[-1] + 1].start_sec if (w_indices[-1] + 1) < len(rough_words) else total_dur
+            pad_l = min(0.55, max(0.08, 0.5 * (rough_words[w_indices[0]].start_sec - prev_end)))
+            pad_r = min(0.55, max(0.08, 0.5 * (next_start - rough_words[w_indices[-1]].end_sec)))
+            c_start = max(0.0, rough_words[w_indices[0]].start_sec - pad_l)
+            c_end = min(total_dur, rough_words[w_indices[-1]].end_sec + pad_r)
+            if c_end - c_start >= 0.12:
+                phrase_windows.append((w_indices, c_start, c_end))
+        print(f"[Stage 3 - HubertFA] Section-merged mode: aligning {len(words)} words across {len(phrase_windows)} sung phrase(s)...")
 
     refined: List[AlignedWord] = list(rough_words)
     ok_phrases = 0
     neural_pcenter_count = 0
 
-    for p_idx, w_indices in enumerate(phrases):
-        prev_end = rough_words[w_indices[0] - 1].end_sec if w_indices[0] > 0 else 0.0
-        next_start = rough_words[w_indices[-1] + 1].start_sec if (w_indices[-1] + 1) < len(rough_words) else total_dur
-
-        pad_l = min(0.35, max(0.05, 0.5 * (rough_words[w_indices[0]].start_sec - prev_end)))
-        pad_r = min(0.35, max(0.05, 0.5 * (next_start - rough_words[w_indices[-1]].end_sec)))
-        c_start = max(0.0, rough_words[w_indices[0]].start_sec - pad_l)
-        c_end = min(total_dur, rough_words[w_indices[-1]].end_sec + pad_r)
-        if c_end - c_start < 0.12:
-            continue
+    for p_idx, (w_indices, c_start, c_end) in enumerate(phrase_windows):
 
         s44_0 = int(round(c_start * sr_target))
         s44_1 = min(len(wav_44k_full), int(round(c_end * sr_target)))
@@ -893,16 +1159,30 @@ def run_hubertfa_lyric_alignment(
                 for local_i, global_i in enumerate(w_indices):
                     w0, w1 = word_bounds[local_i]
                     rw = rough_words[global_i]
-                    # Confidence-gated anti-jump guard: allow HubertFA up to 0.85s rescue when MMS_FA was low-conf
-                    max_jump = 0.85 if (rw.confidence < 0.45 and phrase_conf >= 0.45) else 0.35
-                    if abs(w0 - rw.start_sec) > max_jump:
-                        continue
-                    # Anti-truncation guard: never chop >0.30s off a held word's tail (e.g. "deception", "night")
-                    if w1 < rw.end_sec - 0.30:
-                        w1 = rw.end_sec
-                    # Short-word articulation floor (e.g. "us" in "led us")
+                    # In Synced LRC mode, trust HubertFA directly inside the LRC line window (no MMS_FA handcuff).
+                    # In plain-text mode, allow up to 2.5s rescue when MMS_FA was collapsed/low-conf (<0.25).
+                    if not using_lrc:
+                        if rw.confidence < 0.25 and phrase_conf >= 0.30:
+                            max_jump = 2.50
+                        elif rw.confidence < 0.45 and phrase_conf >= 0.45:
+                            max_jump = 0.85
+                        else:
+                            max_jump = 0.35
+                        if abs(w0 - rw.start_sec) > max_jump:
+                            continue
+                    next_w_start = (
+                        word_bounds[local_i + 1][0]
+                        if (local_i + 1) in word_bounds
+                        else (rough_words[global_i + 1].start_sec if (global_i + 1) < len(rough_words) else total_dur)
+                    )
+                    # Confidence-gated anti-truncation guard: only restore MMS_FA tail when MMS_FA was confident
+                    # and never allow it to bleed past the next word's start
+                    if rw.confidence >= 0.45 and w1 < rw.end_sec - 0.30:
+                        w1 = min(rw.end_sec, c_end, max(w1, next_w_start))
+                    # Short-word articulation floor (e.g. "us" in "led us") without bleeding into next word
                     if w1 < w0 + 0.055:
-                        w1 = max(w0 + 0.055, rw.end_sec)
+                        floor_end = max(w0 + 0.055, rw.end_sec) if rw.confidence >= 0.45 else (w0 + 0.055)
+                        w1 = min(floor_end, max(w0 + 0.045, next_w_start))
 
                     ph_spans_w = word_ph_spans.get(local_i, [])
                     w0, snapped_pc = _compute_neural_vowel_pcenter(w0, w1, ph_spans_w)
@@ -928,10 +1208,65 @@ def run_hubertfa_lyric_alignment(
                     )
                 ok_phrases += 1
         except Exception as exc:
-            print(f"[Stage 3 - HubertFA] Phrase {p_idx + 1}/{len(phrases)} fallback to MMS_FA ({exc})")
+            print(f"[Stage 3 - HubertFA] Window {p_idx + 1}/{len(phrase_windows)} fallback to MMS_FA ({exc})")
 
+    refined, overlap_fixes = _clamp_monotonic_word_bounds(refined)
     print(
-        f"[Stage 3 - HubertFA] Refined {ok_phrases}/{len(phrases)} phrase(s) in "
-        f"{time.perf_counter() - t0:.2f}s (neural vowel P-center snapped {neural_pcenter_count}/{len(words)} words)."
+        f"[Stage 3 - HubertFA] Refined {ok_phrases}/{len(phrase_windows)} window(s) in "
+        f"{time.perf_counter() - t0:.2f}s (mode={'synced_lrc' if using_lrc else 'section_merged'}, "
+        f"neural vowel P-center snapped {neural_pcenter_count}/{len(words)} words, "
+        f"clamped {overlap_fixes} overlap(s))."
     )
     return refined
+
+
+def _reclamp_syllable_spans(
+    spans: Tuple[Tuple[float, float], ...],
+    w0: float,
+    w1: float,
+) -> Tuple[Tuple[float, float], ...]:
+    if not spans:
+        return ()
+    out: List[Tuple[float, float]] = []
+    for s0, s1 in spans:
+        c0 = max(w0, min(w1, float(s0)))
+        c1 = max(c0, min(w1, float(s1)))
+        out.append((c0, c1))
+    out[0] = (w0, max(w0, out[0][1]))
+    out[-1] = (min(out[-1][0], w1), w1)
+    return tuple(out)
+
+
+def _clamp_monotonic_word_bounds(
+    aligned: List[AlignedWord],
+    min_word_dur: float = 0.045,
+) -> Tuple[List[AlignedWord], int]:
+    """Guarantee non-overlapping monotonic word boundaries after per-phrase HubertFA refinement."""
+    if len(aligned) < 2:
+        return aligned, 0
+    out = list(aligned)
+    fixes = 0
+    for i in range(len(out) - 1):
+        cur = out[i]
+        nxt = out[i + 1]
+        if cur.end_sec > nxt.start_sec + 1e-4:
+            fixes += 1
+            new_cur_end = max(cur.start_sec + min_word_dur, nxt.start_sec)
+            out[i] = AlignedWord(
+                word=cur.word,
+                start_sec=cur.start_sec,
+                end_sec=new_cur_end,
+                confidence=cur.confidence,
+                syllable_spans=_reclamp_syllable_spans(cur.syllable_spans, cur.start_sec, new_cur_end),
+            )
+            if nxt.start_sec < new_cur_end:
+                new_nxt_start = new_cur_end
+                new_nxt_end = max(nxt.end_sec, new_nxt_start + min_word_dur)
+                out[i + 1] = AlignedWord(
+                    word=nxt.word,
+                    start_sec=new_nxt_start,
+                    end_sec=new_nxt_end,
+                    confidence=nxt.confidence,
+                    syllable_spans=_reclamp_syllable_spans(nxt.syllable_spans, new_nxt_start, new_nxt_end),
+                )
+    return out, fixes

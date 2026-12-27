@@ -32,6 +32,7 @@ def _get_g2p():
     return _G2P_INSTANCE
 
 
+_LRC_TIME_RE = re.compile(r"^\s*\[(\d{1,3}):(\d{2}(?:\.\d{1,3})?)\]")
 _SECTION_TAG_RE = re.compile(r"\[[^\]]*\]|\([^)]*\)")
 _REPEAT_RE = re.compile(r"\b[xX]\d+\b")
 _NON_ALPHA_KEEP_APOSTROPHE_RE = re.compile(r"[^a-zA-Z'\-\s]")
@@ -99,6 +100,7 @@ class LyricWord:
     syllables: int    # Estimated syllable count (used to decide '+' vs '+~')
     line_index: int = 0    # v3.8.2: 0-based sung lyric line index
     stanza_index: int = 0  # v3.8.2: 0-based stanza/section index (split on blank lines or [Section] tags)
+    line_start_sec: Optional[float] = None  # v3.8.9l: Optional synced LRC line start timestamp (seconds)
 
 
 def count_arpabet_syllables(phonemes: List[str]) -> int:
@@ -164,7 +166,16 @@ def parse_english_lyrics(raw_text: str) -> List[LyricWord]:
                 stanza_has_words = False
             continue
 
-        # Remove bracketed/parenthetical tags like [Chorus], [Verse 1], (x2)
+        # Extract optional leading synced LRC timestamp (e.g. [01:33.50]) before stripping brackets
+        line_ts: Optional[float] = None
+        m_lrc = _LRC_TIME_RE.match(stripped)
+        if m_lrc:
+            try:
+                line_ts = int(m_lrc.group(1)) * 60.0 + float(m_lrc.group(2))
+            except Exception:
+                line_ts = None
+
+        # Remove bracketed/parenthetical tags like [Chorus], [Verse 1], [01:33.50], (x2)
         text = _SECTION_TAG_RE.sub(" ", stripped)
         text = _REPEAT_RE.sub(" ", text)
         # Normalize curly apostrophes and dashes
@@ -193,6 +204,7 @@ def parse_english_lyrics(raw_text: str) -> List[LyricWord]:
                         syllables=estimate_english_syllables(display),
                         line_index=line_idx,
                         stanza_index=stanza_idx,
+                        line_start_sec=line_ts,
                     )
                 )
 

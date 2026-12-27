@@ -270,7 +270,7 @@ def build_svp_expression_points(
 
     if preset == "rock_punch":
         specs = [
-            ("loudness", cfg.enable_dyn_curve, expr_track.loudness_db * (0.55 * strength), -8.0, 5.5, 0.45),
+            ("loudness", cfg.enable_dyn_curve, expr_track.loudness_db * (0.55 * strength) + 1.2, -3.0, 6.0, 0.45),
             (
                 "tension",
                 cfg.enable_tension_curve,
@@ -306,7 +306,7 @@ def build_svp_expression_points(
         ]
     elif preset == "natural":
         specs = [
-            ("loudness", cfg.enable_dyn_curve, expr_track.loudness_db * (0.60 * strength), -10.0, 5.5, 0.45),
+            ("loudness", cfg.enable_dyn_curve, expr_track.loudness_db * (0.60 * strength) + 1.0, -4.5, 6.0, 0.45),
             ("tension", cfg.enable_tension_curve, expr_track.tension * (0.60 * strength), -0.50, 0.70, 0.04),
             ("breathiness", cfg.enable_breathiness_curve, expr_track.breathiness * (0.40 * strength), -0.45, 0.35, 0.04),
             ("voicing", cfg.enable_voicing_curve, 1.0 - (1.0 - expr_track.voicing) * (0.35 * strength), 0.70, 1.0, 0.04),
@@ -314,7 +314,7 @@ def build_svp_expression_points(
         ]
     else:  # airy_ballad
         specs = [
-            ("loudness", cfg.enable_dyn_curve, expr_track.loudness_db * (0.65 * strength), -12.0, 5.5, 0.45),
+            ("loudness", cfg.enable_dyn_curve, expr_track.loudness_db * (0.65 * strength) + 0.8, -5.5, 6.0, 0.45),
             ("tension", cfg.enable_tension_curve, expr_track.tension * (0.65 * strength), -0.75, 0.75, 0.04),
             ("breathiness", cfg.enable_breathiness_curve, expr_track.breathiness * (0.55 * strength), -0.60, 0.70, 0.04),
             ("voicing", cfg.enable_voicing_curve, 1.0 - (1.0 - expr_track.voicing) * (0.60 * strength), 0.35, 1.0, 0.04),
@@ -355,6 +355,34 @@ def build_svp_expression_points(
                     plateau = float(np.percentile(raw_v, 75))
                     floor_v = max(lo, plateau - 0.14)
                     raw_v = [max(v, floor_v) for v in raw_v]
+
+            # v3.8.9o: Loudness onset attack guard + slew-rate limiter (prevents -7dB/10ms consonant-pocket cliffs)
+            if name == "loudness" and len(raw_v) >= 2:
+                note_p75 = float(np.percentile(raw_v, 75))
+                onset_floor = max(lo, min(0.0, note_p75 - 2.2))
+                onset_end_tick = note.position_tick + time_axis.ms_to_ticks(35.0, at_tick=note.position_tick)
+                for k_o in range(len(raw_t)):
+                    if raw_t[k_o] <= onset_end_tick:
+                        raw_v[k_o] = max(raw_v[k_o], onset_floor)
+                    else:
+                        break
+                # Downsample to >=25ms spacing & slew-rate limit to <=0.08 dB/ms
+                min_dt_ticks = max(1, time_axis.ms_to_ticks(25.0, at_tick=note.position_tick))
+                filt_t = [raw_t[0]]
+                filt_v = [raw_v[0]]
+                for k_s in range(1, len(raw_t)):
+                    if k_s < len(raw_t) - 1 and (raw_t[k_s] - filt_t[-1]) < min_dt_ticks:
+                        continue
+                    dt_ms = max(10.0, (time_axis.tick_to_sec(raw_t[k_s]) - time_axis.tick_to_sec(filt_t[-1])) * 1000.0)
+                    max_dv = 0.08 * dt_ms
+                    dv = raw_v[k_s] - filt_v[-1]
+                    if abs(dv) > max_dv:
+                        v_clamped = filt_v[-1] + (max_dv if dv > 0 else -max_dv)
+                    else:
+                        v_clamped = raw_v[k_s]
+                    filt_t.append(raw_t[k_s])
+                    filt_v.append(float(np.clip(v_clamped, lo, hi)))
+                raw_t, raw_v = filt_t, filt_v
 
             # Gentle phrase-end loudness taper before rests
             if name == "loudness" and len(raw_v) >= 4:
