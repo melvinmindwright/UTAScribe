@@ -47,7 +47,7 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
         base_dir = cfg.output_dir / base_project_name
         if base_dir.exists():
             import shutil
-            for fname in ("lead_dry.wav", "lead_align.wav", "off_vocal.wav"):
+            for fname in ("lead_dry.wav", "lead_align.wav", "off_vocal.wav", "off_vocal_pure.wav"):
                 src_f = base_dir / fname
                 dst_f = work_dir / fname
                 if src_f.exists() and not dst_f.exists():
@@ -55,6 +55,18 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
                         shutil.copy2(src_f, dst_f)
                     except Exception:
                         pass
+            base_stems = base_dir / "stems"
+            if base_stems.exists():
+                dst_stems = work_dir / "stems"
+                dst_stems.mkdir(parents=True, exist_ok=True)
+                for pattern in ("stage1_*.stamp", "raw_vocals.wav", "*game*.json"):
+                    for sf_path in base_stems.glob(pattern):
+                        dst_sf = dst_stems / sf_path.name
+                        if sf_path.is_file() and not dst_sf.exists():
+                            try:
+                                shutil.copy2(sf_path, dst_sf)
+                            except Exception:
+                                pass
 
     print(f"=== UTAScribe v{UTASCRIBE_VERSION}: {project_name} ===")
     raw_lyrics = lyrics_path.read_text(encoding="utf-8")
@@ -67,7 +79,7 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
     stems = separate_and_clean_vocals(song_path, work_dir, cfg)
 
     # Stage 2A/2B: Tempo map + Neural F0 (FCPE CUDA -> SwiftF0 fallback) + 180 ms vibrato segmentation
-    time_axis = extract_tempo_map(song_path, cfg)
+    time_axis = extract_tempo_map(song_path, cfg, fallback_wav=stems.off_vocal_wav)
     pitch_track, raw_notes = extract_pitch_and_notes(stems.lead_dry_wav, cfg)
     note_extractor_used = "heuristic"
     if getattr(cfg, "note_extractor", "heuristic") in ("game_large", "game_small"):

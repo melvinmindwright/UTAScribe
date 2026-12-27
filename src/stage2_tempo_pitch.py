@@ -4,7 +4,9 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
+import subprocess
+import tempfile
 
 import numpy as np
 
@@ -209,9 +211,59 @@ def build_tempo_map_from_beats(
 _BEAT_THIS_CACHE: dict = {}
 
 
-def extract_tempo_map(audio_path: Path, cfg: PipelineConfig) -> TimeAxis:
-    """Run CPJKU/beat_this on CUDA (or CPU fallback) to build TimeAxis (cached across runs)."""
+_BEAT_THIS_NATIVE_EXTS = {".wav", ".flac", ".ogg", ".mp3"}
+
+
+def _decode_to_temp_wav(audio_path: Path) -> Optional[Path]:
+    """Decode any FFmpeg-supported container (e.g. .m4a, .opus, .webm, .mp4) to a temp mono WAV."""
+    tmp = tempfile.NamedTemporaryFile(suffix=".wav", prefix="utascribe_beat_", delete=False)
+    tmp_path = Path(tmp.name)
+    tmp.close()
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(audio_path),
+                "-ac",
+                "1",
+                "-ar",
+                "22050",
+                "-c:a",
+                "pcm_s16le",
+                str(tmp_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if proc.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 1024:
+            return tmp_path
+    except Exception:
+        pass
+    try:
+        tmp_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return None
+
+
+def extract_tempo_map(
+    audio_path: Path,
+    cfg: PipelineConfig,
+    fallback_wav: Optional[Path] = None,
+) -> TimeAxis:
+    """Run CPJKU/beat_this on CUDA (or CPU fallback) to build TimeAxis (cached across runs).
+
+    Automatically falls back to ``fallback_wav`` (e.g. Stage 1 ``off_vocal.wav``) or an
+    FFmpeg-decoded temporary WAV when ``audio_path`` uses a container such as ``.m4a``
+    that ``beat_this`` / ``soundfile`` cannot open directly on Windows.
+    """
     print("[Stage 2A] Tracking beats & tempo map (beat_this)...")
+    tmp_wav: Optional[Path] = None
     try:
         import torch
         from beat_this.inference import File2Beats
@@ -221,7 +273,36 @@ def extract_tempo_map(audio_path: Path, cfg: PipelineConfig) -> TimeAxis:
         if tracker is None:
             tracker = File2Beats(checkpoint_path="final0", device=dev, dbn=False)
             _BEAT_THIS_CACHE[dev] = tracker
-        beats, _downbeats = tracker(str(audio_path))
+
+        target_path = audio_path
+        ext = audio_path.suffix.lower()
+        if ext not in _BEAT_THIS_NATIVE_EXTS:
+            if fallback_wav is not None and fallback_wav.exists():
+                target_path = fallback_wav
+                print(f"          Using decoded WAV stem ({fallback_wav.name}) for {ext or 'non-WAV'} beat tracking.")
+            else:
+                tmp_wav = _decode_to_temp_wav(audio_path)
+                if tmp_wav is not None:
+                    target_path = tmp_wav
+                    print(f"          Decoded {ext or 'input'} via FFmpeg for beat tracking.")
+
+        try:
+            beats, _downbeats = tracker(str(target_path))
+        except Exception:
+            # Retry once on fallback_wav or FFmpeg-decoded WAV if direct open failed
+            retry_path: Optional[Path] = None
+            if target_path == audio_path and fallback_wav is not None and fallback_wav.exists():
+                retry_path = fallback_wav
+                print(f"          Retrying beat_this on decoded WAV stem ({fallback_wav.name})...")
+            elif tmp_wav is None:
+                tmp_wav = _decode_to_temp_wav(audio_path)
+                if tmp_wav is not None:
+                    retry_path = tmp_wav
+                    print("          Retrying beat_this via FFmpeg-decoded WAV...")
+            if retry_path is None:
+                raise
+            beats, _downbeats = tracker(str(retry_path))
+
         tempos = build_tempo_map_from_beats(
             np.asarray(beats),
             constant_bpm=cfg.constant_bpm,
@@ -237,6 +318,12 @@ def extract_tempo_map(audio_path: Path, cfg: PipelineConfig) -> TimeAxis:
     except Exception as exc:
         print(f"[Stage 2A] Warning: beat_this failed ({exc}); falling back to {cfg.default_bpm} BPM.")
         return TimeAxis([TempoPoint(0, cfg.default_bpm)], resolution=cfg.resolution)
+    finally:
+        if tmp_wav is not None:
+            try:
+                tmp_wav.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 def compute_vibrato_median_frames(timestamps: np.ndarray, window_ms: float) -> int:

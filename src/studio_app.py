@@ -1334,7 +1334,7 @@ def build_ui() -> gr.Blocks:
     ds_singers = list_openutau_singers(cli_path=detected_cli)
     saved_ds_singer = str(st.get("last_ds_singer", "")).strip()
     default_ds_singer = saved_ds_singer if saved_ds_singer in ds_singers else ds_singers[0]
-    default_auto_render_ds = bool(st.get("auto_render_ds", detected_cli is not None))
+    default_auto_render_ds = bool(st.get("auto_render_ds", False))
     default_ds_pitch_mode = str(st.get("last_ds_pitch_mode", next(iter(DIFFSINGER_PITCH_MODES.keys()))))
     if default_ds_pitch_mode not in DIFFSINGER_PITCH_MODES:
         default_ds_pitch_mode = next(iter(DIFFSINGER_PITCH_MODES.keys()))
@@ -1473,7 +1473,7 @@ def build_ui() -> gr.Blocks:
                         with gr.Row(elem_classes=["us-toggle-strip"]):
                             auto_render_ds_cb = gr.Checkbox(
                                 value=default_auto_render_ds,
-                                label="Auto-Render & Auto-Mix",
+                                label="Auto-Render & Auto-Mix (DiffSinger Preview — adds ~3–5 min)",
                             )
                             export_ust_cb = gr.Checkbox(
                                 value=default_export_ust,

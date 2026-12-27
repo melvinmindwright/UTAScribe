@@ -685,11 +685,54 @@ def _load_hubertfa_bundle(cfg: PipelineConfig) -> dict:
 # ---------------------------------------------------------------------------
 # Full-Song Phrase-Chunked Singing Forced Alignment
 # ---------------------------------------------------------------------------
+def _normalize_phrase_pair(seg_44k, seg_16k, target_rms: float = 0.125, max_gain: float = 8.0):
+    """Apply matched gentle RMS normalization to quiet sung phrases (up to +18 dB, peak <= 0.95)."""
+    import torch
+
+    rms = float(torch.sqrt(torch.mean(seg_44k * seg_44k) + 1e-10).item())
+    peak = float(torch.max(torch.abs(seg_44k)).item()) if seg_44k.numel() else 0.0
+    if rms <= 1e-4 or peak <= 1e-4:
+        return seg_44k, seg_16k
+    if rms >= target_rms:
+        return seg_44k, seg_16k
+    gain = min(max_gain, target_rms / rms, 0.95 / peak)
+    if gain <= 1.05:
+        return seg_44k, seg_16k
+    return seg_44k * gain, seg_16k * gain
+
+
+def _compute_neural_vowel_pcenter(
+    w0: float,
+    w1: float,
+    phoneme_spans: List[Tuple[str, float, float]],
+) -> Tuple[float, bool]:
+    """Shift consonant-initial word start slightly toward HubertFA's detected vowel nucleus."""
+    if not phoneme_spans or (w1 - w0) < 0.09:
+        return w0, False
+    first_ph = phoneme_spans[0][0]
+    if first_ph in _ARPABET_VOWELS:
+        return w0, False
+    first_vowel_t0 = None
+    for ph, t0_p, _t1_p in phoneme_spans:
+        if ph in _ARPABET_VOWELS:
+            first_vowel_t0 = float(t0_p)
+            break
+    if first_vowel_t0 is None:
+        return w0, False
+    lead_dur = first_vowel_t0 - w0
+    if 0.025 <= lead_dur <= 0.115:
+        shift = min(0.055, 0.55 * lead_dur)
+        new_w0 = w0 + shift
+        if (w1 - new_w0) >= 0.065:
+            return new_w0, True
+    return w0, False
+
+
 def _group_rough_words_into_phrases(
     rough_words: List[AlignedWord],
-    gap_split_sec: float = 0.28,
-    max_phrase_sec: float = 7.5,
-    held_note_split_sec: float = 0.85,
+    gap_split_sec: float = 0.55,
+    max_phrase_sec: float = 10.5,
+    held_note_split_sec: float = 1.65,
 ) -> List[List[int]]:
     """Group rough MMS_FA word indices into tight sung phrases (<= 7.5s) for HubertFA.
 
@@ -763,6 +806,7 @@ def run_hubertfa_lyric_alignment(
 
     refined: List[AlignedWord] = list(rough_words)
     ok_phrases = 0
+    neural_pcenter_count = 0
 
     for p_idx, w_indices in enumerate(phrases):
         prev_end = rough_words[w_indices[0] - 1].end_sec if w_indices[0] > 0 else 0.0
@@ -784,6 +828,7 @@ def run_hubertfa_lyric_alignment(
         seg_16k = wav_16k_full[s16_0:s16_1].to(device)
         if seg_16k.numel() < 400 or seg_44k.numel() < hop_size:
             continue
+        seg_44k, seg_16k = _normalize_phrase_pair(seg_44k, seg_16k)
 
         # Build phoneme sequence with optional SP between every word
         ph_seq: List[str] = ["SP"]
@@ -848,8 +893,9 @@ def run_hubertfa_lyric_alignment(
                 for local_i, global_i in enumerate(w_indices):
                     w0, w1 = word_bounds[local_i]
                     rw = rough_words[global_i]
-                    # Anti-jump anchor guard: reject >0.35s jumps away from MMS_FA rough start
-                    if abs(w0 - rw.start_sec) > 0.35:
+                    # Confidence-gated anti-jump guard: allow HubertFA up to 0.85s rescue when MMS_FA was low-conf
+                    max_jump = 0.85 if (rw.confidence < 0.45 and phrase_conf >= 0.45) else 0.35
+                    if abs(w0 - rw.start_sec) > max_jump:
                         continue
                     # Anti-truncation guard: never chop >0.30s off a held word's tail (e.g. "deception", "night")
                     if w1 < rw.end_sec - 0.30:
@@ -858,7 +904,12 @@ def run_hubertfa_lyric_alignment(
                     if w1 < w0 + 0.055:
                         w1 = max(w0 + 0.055, rw.end_sec)
 
-                    raw_syls = group_phoneme_intervals_into_syllables(word_ph_spans.get(local_i, []))
+                    ph_spans_w = word_ph_spans.get(local_i, [])
+                    w0, snapped_pc = _compute_neural_vowel_pcenter(w0, w1, ph_spans_w)
+                    if snapped_pc:
+                        neural_pcenter_count += 1
+
+                    raw_syls = group_phoneme_intervals_into_syllables(ph_spans_w)
                     if raw_syls:
                         # Clamp syllable spans to [w0, w1] so final held syllable extends to w1
                         syl_list = [(max(w0, s0), min(w1, max(s0, s1))) for s0, s1 in raw_syls]
@@ -881,6 +932,6 @@ def run_hubertfa_lyric_alignment(
 
     print(
         f"[Stage 3 - HubertFA] Refined {ok_phrases}/{len(phrases)} phrase(s) in "
-        f"{time.perf_counter() - t0:.2f}s."
+        f"{time.perf_counter() - t0:.2f}s (neural vowel P-center snapped {neural_pcenter_count}/{len(words)} words)."
     )
     return refined
