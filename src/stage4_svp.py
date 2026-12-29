@@ -54,6 +54,36 @@ _SVP_INFORMAL_PHONEMES: Dict[str, Tuple[str, ...]] = {
 }
 
 
+_JP_ROMAJI_TOKENS = frozenset({
+    "a", "i", "u", "e", "o", "n",
+    "ka", "ki", "ku", "ke", "ko", "ga", "gi", "gu", "ge", "go",
+    "sa", "shi", "su", "se", "so", "za", "ji", "zu", "ze", "zo",
+    "ta", "chi", "tsu", "te", "to", "da", "de", "do",
+    "na", "ni", "nu", "ne", "no",
+    "ha", "hi", "fu", "he", "ho", "ba", "bi", "bu", "be", "bo", "pa", "pi", "pu", "pe", "po",
+    "ma", "mi", "mu", "me", "mo", "ya", "yu", "yo",
+    "ra", "ri", "ru", "re", "ro", "wa", "wi", "we", "wo",
+    "kya", "kyu", "kyo", "gya", "gyu", "gyo",
+    "sha", "shu", "sho", "ja", "ju", "jo",
+    "cha", "chu", "cho", "nya", "nyu", "nyo",
+    "hya", "hyu", "hyo", "bya", "byu", "byo", "pya", "pyu", "pyo",
+    "mya", "myu", "myo", "rya", "ryu", "ryo",
+    "fa", "fi", "fe", "fo", "ti", "di", "tu", "du", "va", "vi", "vu", "ve", "vo",
+    "she", "je", "che", "tsa", "tsi", "tse", "tso", "br",
+})
+
+
+def _is_embedded_english_lyric(lyric: str, prev_was_eng: bool = False) -> bool:
+    tok = (lyric or "").strip().lower()
+    if not tok:
+        return False
+    if tok in ("+", "-"):
+        return prev_was_eng
+    if tok.isascii() and any(c.isalpha() for c in tok) and tok not in _JP_ROMAJI_TOKENS:
+        return True
+    return False
+
+
 def map_openutau_lyric_to_svp(lyric: str) -> str:
     """Convert OpenUTAU EN-to-JA continuation markers to Synthesizer V syntax."""
     s = (lyric or "").strip()
@@ -95,6 +125,7 @@ def _build_svp_dict(
     off_vocal_gain_db: float = -6.0,
     backing_rel_path: Optional[str] = None,
     backing_duration_sec: float = 0.0,
+    vocal_language: str = "en",
 ) -> dict:
     """Build a valid Synthesizer V Studio 2 AI (.svp, v146) JSON dictionary.
 
@@ -156,13 +187,14 @@ def _build_svp_dict(
             idx_p = j_p
             continue
         # v3.9.3: Held "to" (>= 170ms) uses full vowel "t uw" ("too") instead of reduced "t ah" ("tuh")
-        if raw_l == "to" and ticks_per_ms > 0.0:
+        if raw_l == "to" and ticks_per_ms > 0.0 and str(vocal_language).lower().startswith("en"):
             dur_ms_to = rebalanced[idx_p][1] / ticks_per_ms
             if dur_ms_to >= 170.0:
                 note_phonemes[idx_p] = "t uw"
         idx_p += 1
 
     svp_notes = []
+    prev_was_eng = False
     for n_i, (pos_tick, dur_tick, tone, lyric) in enumerate(rebalanced):
         onset_b = ticks_to_blicks(pos_tick, resolution)
         dur_b = max(ticks_to_blicks(15, resolution), ticks_to_blicks(dur_tick, resolution))
@@ -172,12 +204,16 @@ def _build_svp_dict(
                 "onset": onset_b,
                 "duration": dur_b,
                 "lyrics": map_openutau_lyric_to_svp(lyric),
-                "phonemes": note_phonemes[n_i],
+                "phonemes": note_phonemes[n_i] if str(vocal_language).lower().startswith("en") else "",
                 "accent": "",
                 "pitch": int(tone),
                 "detune": 0,
                 "instantMode": not include_pitch_delta,
-                "attributes": {"evenSyllableDuration": True},
+                "attributes": (
+                    {"evenSyllableDuration": True, "languageOverride": "english", "phonesetOverride": "arpabet"}
+                    if (str(vocal_language).lower().startswith("ja") and _is_embedded_english_lyric(lyric, prev_was_eng))
+                    else {"evenSyllableDuration": True}
+                ),
                 "systemAttributes": {"evenSyllableDuration": True},
                 "pitchTakes": {
                     "activeTakeId": 0,
@@ -189,6 +225,7 @@ def _build_svp_dict(
                 },
             }
         )
+        prev_was_eng = _is_embedded_english_lyric(lyric, prev_was_eng)
 
     lead_params = _empty_parameters()
     if include_pitch_delta and pitd_xs and pitd_ys:
@@ -209,7 +246,7 @@ def _build_svp_dict(
 
     tracks = [
         {
-            "name": "Lead Vocal (UTAScribe v3.9)",
+            "name": "Lead Vocal (UTAScribe v4.0-alpha)" if vocal_language == "ja" else "Lead Vocal (UTAScribe v3.9)",
             "dispColor": "ff4fa3ff",
             "dispOrder": 0,
             "renderEnabled": True,
@@ -233,10 +270,10 @@ def _build_svp_dict(
                 "isInstrumental": False,
                 "database": {
                     "name": (singer_name or "").strip(),
-                    "language": "english",
-                    "phoneset": "arpabet",
-                    "languageOverride": "english",
-                    "phonesetOverride": "arpabet",
+                    "language": "japanese" if vocal_language == "ja" else "english",
+                    "phoneset": "romaji" if vocal_language == "ja" else "arpabet",
+                    "languageOverride": "japanese" if vocal_language == "ja" else "english",
+                    "phonesetOverride": "romaji" if vocal_language == "ja" else "arpabet",
                 },
                 "dictionary": "",
                 "voice": {
@@ -417,6 +454,7 @@ def write_svp(
         off_vocal_gain_db=off_gain_db,
         backing_rel_path=backing_rel,
         backing_duration_sec=backing_vocals_duration_ms / 1000.0,
+        vocal_language=getattr(cfg, "vocal_language", "en"),
     )
 
     output_svp.parent.mkdir(parents=True, exist_ok=True)
@@ -532,6 +570,7 @@ def convert_ustx_to_svp(
         expression_points=expr_pts or None,
         singer_name=singer_name,
         vocal_mode=vocal_mode,
+        vocal_language="ja" if any(ord(ch) >= 0x3040 for ch in project_name) else "en",
     )
 
     dest_svp.parent.mkdir(parents=True, exist_ok=True)

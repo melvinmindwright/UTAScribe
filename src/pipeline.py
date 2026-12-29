@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, is_dataclass
 import json
 from pathlib import Path
 import time
@@ -36,6 +36,15 @@ def _wav_duration_ms(wav_path: Path) -> float:
 
 
 def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Path:
+
+    # v4.0.0: Isolated Japanese mode check (no-op for English)
+    if getattr(cfg, "vocal_language", "en") == "ja":
+        try:
+            from .stage3_japanese import detect_japanese_checkpoint_status
+            _jp_ok, _jp_status = detect_japanese_checkpoint_status()
+            print(f"          [Stage 3-JA] Isolated Japanese mode active ({_jp_status}).")
+        except Exception:
+            pass
     t0 = time.perf_counter()
     base_project_name = song_path.stem
     use_hubertfa = getattr(cfg, "lyric_aligner", "mms_fa") == "hubertfa"
@@ -71,10 +80,20 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
 
     print(f"=== UTAScribe v{UTASCRIBE_VERSION}: {project_name} ===")
     raw_lyrics = lyrics_path.read_text(encoding="utf-8")
-    words = parse_english_lyrics(raw_lyrics)
-    if not words:
-        raise ValueError(f"No valid English words found in {lyrics_path}")
-    print(f"[Lyrics] Parsed {len(words)} words ({sum(w.syllables for w in words)} est. syllables).")
+    is_japanese = getattr(cfg, "vocal_language", "en") == "ja"
+    jp_moras = []
+    if is_japanese:
+        from .stage3_japanese import tokenize_japanese_moras
+        jp_moras = tokenize_japanese_moras(raw_lyrics)
+        if not jp_moras:
+            raise ValueError(f"No valid Japanese lyrics/moras found in {lyrics_path}")
+        print(f"[Lyrics-JA] Parsed {len(jp_moras)} moras from {lyrics_path.name}.")
+        words = []
+    else:
+        words = parse_english_lyrics(raw_lyrics)
+        if not words:
+            raise ValueError(f"No valid English words found in {lyrics_path}")
+        print(f"[Lyrics] Parsed {len(words)} words ({sum(w.syllables for w in words)} est. syllables).")
 
     # Stage 1: Separation & De-Echo / De-Reverb (+ consonant-preserved alignment stem)
     stems = separate_and_clean_vocals(song_path, work_dir, cfg)
@@ -110,38 +129,91 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
     with ThreadPoolExecutor(max_workers=1) as _expr_pool:
         _expr_future = _expr_pool.submit(extract_expression_track, stems.lead_dry_wav, pitch_track, cfg)
 
-        # Stage 3: GPU Forced Alignment + Acoustic P-Center Vowel-Onset Snap + Anti-Drift Cross-Ref
+        # Stage 3: GPU Forced Alignment (EN) or Isolated Mora Mapping (JA)
         align_wav = stems.lead_align_wav if (stems.lead_align_wav and stems.lead_align_wav.exists()) else stems.lead_dry_wav
-        lyric_aligner_used = "mms_wav2vec2"
+        pcenter_shifted = 0
+        fcpe_onsets_locked = 0
         lyric_aligner_fallback_reason = None
-        rough_words = run_mms_forced_alignment(align_wav, words, cfg, raw_notes=raw_notes, pitch_track=pitch_track)
-        aligned_words = rough_words
-        if getattr(cfg, "lyric_aligner", "hubertfa") == "hubertfa" and rough_words:
-            try:
-                from .stage3_hubertfa import run_hubertfa_lyric_alignment
 
-                # v3.8.1: Feed clean dry vocal (lead_dry.wav) to HubertFA rather than the 18%-reverb
-                # lead_align.wav stem so its power-curve edge detector gets crisp vowel/consonant edges.
-                aligned_words = run_hubertfa_lyric_alignment(stems.lead_dry_wav, words, rough_words, cfg)
-                lyric_aligner_used = "hubertfa_en_v2"
+        if is_japanese:
+            from .stage3_align import AlignedNote
+            from .stage3_japanese import (
+                build_japanese_aligned_notes,
+                build_japanese_notes_onset_first,
+                cap_japanese_note_holds,
+                sanitize_japanese_notes,
+                tokenize_japanese_words_and_moras,
+            )
+
+            aligned_words = []
+            flags = []
+            jp_words, jp_word_mora_groups = tokenize_japanese_words_and_moras(raw_lyrics)
+            jp_ctc_emissions = None
+            try:
+                try:
+                    rough_jp, jp_ctc_emissions = run_mms_forced_alignment(
+                        align_wav,
+                        jp_words,
+                        cfg,
+                        raw_notes=raw_notes,
+                        pitch_track=pitch_track,
+                        return_emissions=True,
+                    )
+                    if rough_jp:
+                        aligned_words = rough_jp
+                except Exception as mms_exc:
+                    lyric_aligner_fallback_reason = f"mms_anchor_skipped: {mms_exc}"
+                    print(f"[Stage 3-JA] MMS_FA CTC emissions unavailable ({mms_exc}); running pure onset-first DP.")
+
+                lyric_aligner_used = "japanese_onset_ctc_dp" if jp_ctc_emissions is not None else "japanese_onset_first_dp"
+                aligned_notes, flags = build_japanese_notes_onset_first(
+                    jp_word_mora_groups,
+                    aligned_words,
+                    raw_notes,
+                    time_axis,
+                    AlignedNote,
+                    ctc_emissions=jp_ctc_emissions,
+                )
+                if not aligned_notes:
+                    raise RuntimeError("Onset-first DP returned 0 aligned Japanese notes")
             except Exception as exc:
                 lyric_aligner_fallback_reason = str(exc)
-                print(f"[Stage 3 - HubertFA] Fallback to MMS_FA ({exc})")
-                aligned_words = rough_words
-        pcenter_shifted = 0
-        # v3.8.1: Skip MMS_FA's P-center onset shift when HubertFA already aligned exact phonemes
-        if cfg.enable_pcenter_snap and aligned_words and lyric_aligner_used != "hubertfa_en_v2":
-            aligned_words, pcenter_shifted = refine_pcenter_word_onsets(
-                aligned_words, stems.lead_dry_wav, pitch_track, cfg
+                lyric_aligner_used = "japanese_mora_alpha"
+                print(f"[Stage 3-JA] Onset-first DP fallback to LRC note-mapper ({exc})")
+                aligned_notes = build_japanese_aligned_notes(jp_moras, raw_notes, time_axis, AlignedNote)
+
+            aligned_notes = cap_japanese_note_holds(aligned_notes, time_axis)
+            _stem_dur_sec = (_wav_duration_ms(stems.off_vocal_wav) / 1000.0) if stems.off_vocal_wav.exists() else None
+            aligned_notes = sanitize_japanese_notes(aligned_notes, time_axis, audio_duration_sec=_stem_dur_sec)
+            print(f"[Stage 3-JA] ({lyric_aligner_used}) Mapped {len(jp_moras)} moras ({len(jp_words)} words) -> {len(aligned_notes)} SynthV romaji notes.")
+        else:
+            lyric_aligner_used = "mms_wav2vec2"
+            rough_words = run_mms_forced_alignment(align_wav, words, cfg, raw_notes=raw_notes, pitch_track=pitch_track)
+            aligned_words = rough_words
+            if getattr(cfg, "lyric_aligner", "hubertfa") == "hubertfa" and rough_words:
+                try:
+                    from .stage3_hubertfa import run_hubertfa_lyric_alignment
+
+                    # v3.8.1: Feed clean dry vocal (lead_dry.wav) to HubertFA rather than the 18%-reverb
+                    # lead_align.wav stem so its power-curve edge detector gets crisp vowel/consonant edges.
+                    aligned_words = run_hubertfa_lyric_alignment(stems.lead_dry_wav, words, rough_words, cfg)
+                    lyric_aligner_used = "hubertfa_en_v2"
+                except Exception as exc:
+                    lyric_aligner_fallback_reason = str(exc)
+                    print(f"[Stage 3 - HubertFA] Fallback to MMS_FA ({exc})")
+                    aligned_words = rough_words
+            # v3.8.1: Skip MMS_FA's P-center onset shift when HubertFA already aligned exact phonemes
+            if cfg.enable_pcenter_snap and aligned_words and lyric_aligner_used != "hubertfa_en_v2":
+                aligned_words, pcenter_shifted = refine_pcenter_word_onsets(
+                    aligned_words, stems.lead_dry_wav, pitch_track, cfg
+                )
+            if getattr(cfg, "enable_fcpe_onset_lock", True) and aligned_words:
+                aligned_words, fcpe_onsets_locked = lock_fcpe_voicing_onsets(
+                    aligned_words, pitch_track, cfg
+                )
+            aligned_notes, flags = cross_reference_lyrics_and_notes(
+                raw_notes, aligned_words, time_axis, cfg, pitch_track=pitch_track
             )
-        fcpe_onsets_locked = 0
-        if getattr(cfg, "enable_fcpe_onset_lock", True) and aligned_words:
-            aligned_words, fcpe_onsets_locked = lock_fcpe_voicing_onsets(
-                aligned_words, pitch_track, cfg
-            )
-        aligned_notes, flags = cross_reference_lyrics_and_notes(
-            raw_notes, aligned_words, time_axis, cfg, pitch_track=pitch_track
-        )
         expr_track = _expr_future.result()
 
     # Stage 4: Smooth Pitch + 4-Lane Human Expression Envelopes + .ustx / .svp Export
@@ -224,14 +296,14 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
         "exported_svp": str(svp_path.name) if svp_path else None,
         "svp_expression_points": svp_expr_counts,
         "ustx_extra_curves": {k: len(v[0]) for k, v in ustx_extra_curves.items()},
-        "total_words": len(words),
-        "aligned_words": len(aligned_words),
+        "total_words": len(jp_moras) if is_japanese else len(words),
+        "aligned_words": min(len(jp_moras), sum(1 for n in aligned_notes if (n.lyric or "").strip() not in ("+", ""))) if is_japanese else len(aligned_words),
         "total_notes": len(aligned_notes),
         "adlibs_retained": adlibs_retained,
         "pitd_points": len(pitd_xs),
         "dyn_points": len(dyn_xs),
         "flagged_count": len(flags),
-        "flags": [asdict(f) for f in flags],
+        "flags": [asdict(f) if is_dataclass(f) else f for f in flags],
     }
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
 

@@ -24,6 +24,7 @@ from .config import (
     EXPRESSION_PRESETS,
     F0_BACKEND_PRESETS,
     LYRIC_ALIGNER_PRESETS,
+    VOCAL_LANGUAGE_PRESETS,
     NOTE_EXTRACTOR_PRESETS,
     UTASCRIBE_VERSION,
     VOICE_RANGE_PRESETS,
@@ -270,15 +271,17 @@ def _open_in_explorer(path_str: str) -> str:
         target = Path(raw).resolve()
     try:
         if sys.platform == "win32":
-            if target.is_file():
-                subprocess.Popen(["explorer", "/select,", str(target)])
-                return f"Opened File Explorer highlighting: {target.name}"
-            if target.is_dir():
-                os.startfile(str(target))
-                return f"Opened folder: {target}"
-            if target.parent.exists():
-                os.startfile(str(target.parent))
-                return f"Opened parent folder: {target.parent}"
+            folder = target.parent if target.is_file() else target
+            if not folder.exists():
+                folder = target.parent if target.parent.exists() else _default_output_dir()
+            folder.mkdir(parents=True, exist_ok=True)
+            try:
+                import ctypes
+                ctypes.windll.user32.AllowSetForegroundWindow(-1)
+            except Exception:
+                pass
+            subprocess.Popen(["explorer", str(folder)])
+            return f"Opened folder: {folder}"
         return f"Saved at: {target}"
     except Exception as exc:
         return f"Could not open Explorer: {exc}"
@@ -421,6 +424,7 @@ def _ui_run_studio(
     enable_pcenter: bool,
     expr_strength: float,
     expr_preset_label: str,
+    vocal_language_label: str = "English (en)",
 ):
     out_dir = Path((output_dir_str or "").strip().strip('"') or "output").resolve()
     recent = _list_recent_ustx(out_dir)
@@ -443,7 +447,8 @@ def _ui_run_studio(
     if not song_file:
         return _empty_err("Drop or select a song file first.")
     if not lyrics_text or not lyrics_text.strip():
-        return _empty_err("Paste English lyrics first (or click Search LRCLIB).")
+        _lang_name = "Japanese" if VOCAL_LANGUAGE_PRESETS.get(vocal_language_label, "en") == "ja" else "English"
+        return _empty_err(f"Paste {_lang_name} lyrics first (or click Search LRCLIB).")
 
     song_path = Path(song_file)
     work_dir = out_dir / song_path.stem
@@ -473,6 +478,7 @@ def _ui_run_studio(
         enable_human_expression=float(expr_strength) > 0.0,
         expression_preset=EXPRESSION_PRESETS.get(expr_preset_label, "rock_punch"),
         expression_strength=float(expr_strength),
+        vocal_language=VOCAL_LANGUAGE_PRESETS.get(vocal_language_label, "en"),
     )
 
     _save_state(
@@ -496,6 +502,7 @@ def _ui_run_studio(
         fmax_hz=float(fmax_hz),
         last_expr_preset=expr_preset_label,
         last_lyric_aligner=lyric_aligner_label,
+        last_vocal_language=vocal_language_label,
     )
 
     try:
@@ -1202,6 +1209,18 @@ button.secondary:hover {
   margin: 8px 0 4px 0;
 }
 
+/* Draggable vertical resize handle on lyrics textbox */
+.us-lrc-query textarea {
+  resize: both !important;
+  overflow: auto !important;
+  min-height: 44px;
+}
+.us-lyrics-box textarea {
+  resize: vertical !important;
+  overflow-y: auto !important;
+  min-height: 180px;
+}
+
 /* Responsive collapse on narrow screens */
 @media (max-width: 960px) {
   .us-kpi-grid {
@@ -1356,6 +1375,9 @@ def build_ui() -> gr.Blocks:
     if default_tempo not in TEMPO_SCALE_MAP:
         default_tempo = "Auto (85-170 BPM Safe)"
 
+    default_vocal_language = st.get("last_vocal_language", list(VOCAL_LANGUAGE_PRESETS.keys())[0])
+    if default_vocal_language not in VOCAL_LANGUAGE_PRESETS:
+        default_vocal_language = list(VOCAL_LANGUAGE_PRESETS.keys())[0]
     default_lyric_aligner = st.get("last_lyric_aligner", list(LYRIC_ALIGNER_PRESETS.keys())[0])
     if default_lyric_aligner not in LYRIC_ALIGNER_PRESETS:
         default_lyric_aligner = list(LYRIC_ALIGNER_PRESETS.keys())[0]
@@ -1396,6 +1418,15 @@ def build_ui() -> gr.Blocks:
     )
 
     is_gpu, hw_label = _detect_compute_device()
+    try:
+        from .config import detect_hardware_defaults
+        _hw_def = detect_hardware_defaults()
+        _vp = str(_hw_def.get("vocal_preset", ""))
+        if _vp.startswith("stem-fission:"):
+            _sf_tag = "Stem Fission " + _vp.split(":", 1)[1]
+            hw_label = f"{hw_label} · {_sf_tag}"
+    except Exception:
+        pass
     print(f"[UTAScribe Studio v{UTASCRIBE_VERSION}] Compute device: {hw_label}")
     hw_bg = "rgba(6, 78, 59, 0.72)" if is_gpu else "rgba(120, 53, 15, 0.72)"
     hw_border = "#10b981" if is_gpu else "#f59e0b"
@@ -1450,18 +1481,26 @@ def build_ui() -> gr.Blocks:
                             lrc_query = gr.Textbox(
                                 label="Lyrics Search (Auto-filled from filename)",
                                 placeholder="Artist + Song Title",
+                                lines=2,
+                                max_lines=8,
                                 scale=4,
+                                elem_classes=["us-lrc-query"],
                             )
                             lrc_btn = gr.Button("Search LRCLIB", variant="secondary", scale=1)
                             lrc_clear_btn = gr.Button("Clear", variant="secondary", elem_classes=["us-btn-ghost"], scale=1)
                         lrc_matches_state = gr.State({})
                         lrc_picker = gr.Dropdown(choices=[], label="Matched Lyrics")
 
+                        _init_is_ja = VOCAL_LANGUAGE_PRESETS.get(default_vocal_language, "en") == "ja"
                         lyrics_box = gr.Textbox(
-                            label="English Lyrics",
+                            label="Japanese Lyrics (Kanji, Kana, or Romaji)" if _init_is_ja else "English Lyrics",
                             lines=10,
-                            max_lines=14,
-                            placeholder="Paste lyrics or click Search LRCLIB above...",
+                            max_lines=40,
+                            placeholder=(
+                                "Paste Japanese lyrics (Kanji, Hiragana, Katakana, or Romaji)..."
+                                if _init_is_ja
+                                else "Paste lyrics or click Search LRCLIB above..."
+                            ),
                             elem_classes=["us-lyrics-box"],
                         )
 
@@ -1550,11 +1589,18 @@ def build_ui() -> gr.Blocks:
                             value=default_automix_preset,
                             label="Auto-Mix Preset",
                         )
-                        voice_preset_dd = gr.Dropdown(
-                            choices=list(VOICE_RANGE_PRESETS.keys()),
-                            value=default_voice,
-                            label="Voice Range Preset",
-                        )
+                        with gr.Row():
+                            vocal_lang_dd = gr.Dropdown(
+                                choices=list(VOCAL_LANGUAGE_PRESETS.keys()),
+                                value=default_vocal_language,
+                                label="Vocal Language",
+                                info="English uses HubertFA/MMS_FA. Japanese uses isolated mora alignment + romaji export.",
+                            )
+                            voice_preset_dd = gr.Dropdown(
+                                choices=list(VOICE_RANGE_PRESETS.keys()),
+                                value=default_voice,
+                                label="Voice Range Preset",
+                            )
 
                     with gr.Accordion("Advanced Engine Options & Alignment Report", open=False):
                         with gr.Row():
@@ -1771,6 +1817,19 @@ def build_ui() -> gr.Blocks:
         lrc_picker.change(_do_lrc_pick, inputs=[lrc_picker, lrc_matches_state], outputs=[lyrics_box, t1_status])
         lrc_clear_btn.click(_do_lrc_clear, inputs=[], outputs=[lrc_matches_state, lrc_picker, lyrics_box, t1_status])
         voice_preset_dd.change(_apply_voice_preset, inputs=[voice_preset_dd], outputs=[fmin_sl, fmax_sl])
+
+        def _on_vocal_lang_change(lang_label: str):
+            is_ja = VOCAL_LANGUAGE_PRESETS.get(lang_label, "en") == "ja"
+            return gr.update(
+                label="Japanese Lyrics (Kanji, Kana, or Romaji)" if is_ja else "English Lyrics",
+                placeholder=(
+                    "Paste Japanese lyrics (Kanji, Hiragana, Katakana, or Romaji)..."
+                    if is_ja
+                    else "Paste lyrics or click Search LRCLIB above..."
+                ),
+            )
+
+        vocal_lang_dd.change(_on_vocal_lang_change, inputs=[vocal_lang_dd], outputs=[lyrics_box])
         def _update_open_folder_btn(status_txt: str, ustx_path: str):
             p = (ustx_path or "").strip().strip('"')
             s_low = (status_txt or "").strip().lower()
@@ -1830,6 +1889,7 @@ def build_ui() -> gr.Blocks:
                 pcenter_cb,
                 expr_strength_sl,
                 expr_preset_dd,
+                vocal_lang_dd,
             ],
             outputs=[
                 t1_status,

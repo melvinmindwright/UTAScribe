@@ -248,13 +248,108 @@ def _build_separator(
         return Separator(**base_kwargs)
 
 
+
+
+def _find_stem_fission_exe() -> Optional[str]:
+    """Locate the stem-fission CLI executable in the active venv or PATH."""
+    import sys
+    scripts_dir = Path(sys.executable).resolve().parent
+    for cand in (scripts_dir / "stem-fission.exe", scripts_dir / "stem-fission"):
+        if cand.exists():
+            return str(cand)
+    return shutil.which("stem-fission")
+
+
+def _run_stem_fission(
+    model_name: str,
+    input_wav: Path,
+    out_dir: Path,
+    weights_dir: Path,
+    stems: tuple[str, ...] = ("vocals",),
+) -> Path:
+    """Run Meta's stem-fission CLI and return the path to the generated vocals.wav."""
+    import os
+    import subprocess
+    exe = _find_stem_fission_exe()
+    if not exe:
+        raise RuntimeError("stem-fission CLI not found in venv or PATH.")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    weights_dir.mkdir(parents=True, exist_ok=True)
+    device = "cuda" if _detect_separator_accel()[0] else "cpu"
+    cmd = [
+        exe,
+        "--model", model_name,
+        "--stems", *stems,
+        "--quality", "medium",
+        "--output-dir", str(out_dir),
+        "--weights-dir", str(weights_dir),
+        "--device", device,
+        str(input_wav),
+    ]
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    if os.name == "nt":
+        # Auto-discover FFmpeg shared DLL directories (WinGet / local bin) so torchcodec loads cleanly
+        extra_bins = []
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            winget_root = Path(local_app) / "Microsoft" / "WinGet" / "Packages"
+            if winget_root.exists():
+                for av_dll in winget_root.glob("Gyan.FFmpeg.Shared*/*/bin/avutil-*.dll"):
+                    extra_bins.append(str(av_dll.parent))
+                    break
+        proj_bin = Path(__file__).resolve().parent.parent / "bin"
+        if proj_bin.exists():
+            extra_bins.append(str(proj_bin))
+        if extra_bins:
+            env["PATH"] = os.pathsep.join(extra_bins) + os.pathsep + env.get("PATH", "")
+    print(f"[Stem Fission] Running {model_name} on {device} (stems={','.join(stems)})...", flush=True)
+    proc = subprocess.run(cmd, env=env)
+    if proc.returncode != 0:
+        raise RuntimeError(f"stem-fission failed (exit {proc.returncode}). Check the terminal output above for details.")
+    _release_cuda_cache()
+    # Output is written to OUTPUT_DIR/<song_stem>/vocals.wav
+    expected = out_dir / input_wav.stem / "vocals.wav"
+    if expected.exists():
+        return expected
+    matches = sorted(out_dir.rglob("vocals.wav"))
+    if matches:
+        return matches[-1]
+    raise RuntimeError(f"stem-fission finished but vocals.wav was not found under {out_dir}")
+
+
+def _subtract_vocal_for_off_vocal(mix_wav: Path, vocal_wav: Path, out_wav: Path) -> Path:
+    """Derive off_vocal.wav by subtracting isolated vocals from the original mixture."""
+    import soundfile as sf
+    mix, sr_m = sf.read(str(mix_wav), dtype="float32", always_2d=True)
+    voc, sr_v = sf.read(str(vocal_wav), dtype="float32", always_2d=True)
+    if sr_v != sr_m:
+        import librosa
+        voc = librosa.resample(voc.T, orig_sr=sr_v, target_sr=sr_m).T
+    if voc.shape[1] == 1 and mix.shape[1] == 2:
+        voc = np.repeat(voc, 2, axis=1)
+    elif mix.shape[1] == 1 and voc.shape[1] == 2:
+        mix = np.repeat(mix, 2, axis=1)
+    n = min(len(mix), len(voc))
+    inst = mix[:n] - voc[:n]
+    peak = float(np.max(np.abs(inst))) if inst.size else 0.0
+    if peak > 0.99:
+        inst = inst * (0.99 / peak)
+    sf.write(str(out_wav), inst, sr_m, subtype="PCM_16")
+    return out_wav
+
+
 def _run_dereverb_model(
     model_name: str,
     rev_in: Path,
     step1c_dir: Path,
     model_cache_dir: Path,
 ) -> Optional[Path]:
-    """Run a single audio-separator de-reverb/de-echo checkpoint and return the dry stem path."""
+    """Run a single de-reverb/de-echo checkpoint (Stem Fission or audio-separator) and return the dry stem path."""
+    if str(model_name).startswith("stem-fission:"):
+        sf_model = str(model_name).split(":", 1)[1].strip() or "dereverb-v1-Large"
+        return _run_stem_fission(sf_model, rev_in, step1c_dir, model_cache_dir, stems=("vocals",))
     sep_rev = _build_separator(model_cache_dir, step1c_dir)
     sep_rev.load_model(model_filename=model_name)
     rev_paths = _resolve_outputs(step1c_dir, sep_rev.separate(str(rev_in)))
@@ -308,7 +403,8 @@ def separate_and_clean_vocals(
 
     mode_tag = "deecho" if cfg.use_deecho_model else "dereverb"
     back_tag = "backing" if cfg.keep_backing_in_off_vocal else "pure"
-    stamp_file = stems_dir / f"stage1_v303_{mode_tag}_{back_tag}.stamp"
+    vp_tag = "sf_" + cfg.vocal_preset.split(":", 1)[1].lower().replace("-", "") if str(cfg.vocal_preset).startswith("stem-fission:") else "roformer"
+    stamp_file = stems_dir / f"stage1_v400_{vp_tag}_{mode_tag}_{back_tag}.stamp"
     # Reuse cache only if generated by v3.0 with matching de-echo/backing mode and audible vocals
     if (
         stamp_file.exists()
@@ -337,35 +433,39 @@ def separate_and_clean_vocals(
             backing_vocals_wav=cached_backing if cached_backing.exists() else None,
         )
 
-    from audio_separator.separator import Separator
-
-    # Step 1A: Vocals vs. Instrumental (RoFormer ensemble preset)
-    # Reuse raw_vocals.wav & off_vocal.wav if already split from an earlier run in the same work_dir
-    if raw_vocals_clean.exists() and off_vocal_target.exists() and _rms_db(raw_vocals_clean) > -45.0:
-        print("[Stage 1A] Reusing cached Step 1A raw_vocals.wav & off_vocal.wav...")
+    step1a_stamp = stems_dir / f"step1a_{vp_tag}.stamp"
+    # Step 1A: Vocals vs. Instrumental (Meta Stem Fission or RoFormer)
+    if step1a_stamp.exists() and raw_vocals_clean.exists() and off_vocal_target.exists() and _rms_db(raw_vocals_clean) > -45.0:
+        print(f"[Stage 1A] Reusing cached Step 1A ({vp_tag}) raw_vocals.wav & off_vocal.wav...")
         current_vocal = raw_vocals_clean
     else:
         print(f"[Stage 1A] Separating vocals & off-vocal (preset={cfg.vocal_preset})...")
         step1a_dir = stems_dir / "step1a"
         step1a_dir.mkdir(parents=True, exist_ok=True)
-        if cfg.vocal_preset.lower().endswith((".ckpt", ".onnx", ".pth", ".yaml")):
-            sep_main = _build_separator(cfg.model_cache_dir, step1a_dir)
-            sep_main.load_model(model_filename=cfg.vocal_preset)
+        if str(cfg.vocal_preset).startswith("stem-fission:"):
+            sf_model = str(cfg.vocal_preset).split(":", 1)[1].strip() or "v1-Large"
+            vocals_path = _run_stem_fission(sf_model, song_path, step1a_dir, cfg.model_cache_dir, stems=("vocals",))
+            shutil.copy2(vocals_path, raw_vocals_clean)
+            _subtract_vocal_for_off_vocal(song_path, raw_vocals_clean, off_vocal_target)
         else:
-            sep_main = _build_separator(cfg.model_cache_dir, step1a_dir, ensemble_preset=cfg.vocal_preset)
-            sep_main.load_model()
-        main_paths = _resolve_outputs(step1a_dir, sep_main.separate(str(song_path)))
-        del sep_main
-        _release_cuda_cache()
+            if cfg.vocal_preset.lower().endswith((".ckpt", ".onnx", ".pth", ".yaml")):
+                sep_main = _build_separator(cfg.model_cache_dir, step1a_dir)
+                sep_main.load_model(model_filename=cfg.vocal_preset)
+            else:
+                sep_main = _build_separator(cfg.model_cache_dir, step1a_dir, ensemble_preset=cfg.vocal_preset)
+                sep_main.load_model()
+            main_paths = _resolve_outputs(step1a_dir, sep_main.separate(str(song_path)))
+            del sep_main
+            _release_cuda_cache()
 
-        vocals_path = _pick_stem(main_paths, ("(vocals)", "_vocals", "vocals"), exclude=("instrumental", "no_vocals"))
-        inst_path = _pick_stem(main_paths, ("(instrumental)", "instrumental", "no_vocals", "other"))
-        if vocals_path is None:
-            raise RuntimeError(f"Could not locate vocal stem in outputs: {main_paths}")
-        if inst_path is not None:
-            shutil.copy2(inst_path, off_vocal_target)
-
-        shutil.copy2(vocals_path, raw_vocals_clean)
+            vocals_path = _pick_stem(main_paths, ("(vocals)", "_vocals", "vocals"), exclude=("instrumental", "no_vocals"))
+            inst_path = _pick_stem(main_paths, ("(instrumental)", "instrumental", "no_vocals", "other"))
+            if vocals_path is None:
+                raise RuntimeError(f"Could not locate vocal stem in outputs: {main_paths}")
+            if inst_path is not None:
+                shutil.copy2(inst_path, off_vocal_target)
+            shutil.copy2(vocals_path, raw_vocals_clean)
+        step1a_stamp.write_text("ok", encoding="utf-8")
         current_vocal = raw_vocals_clean
         print(f"          Step 1A vocal RMS: {_rms_db(current_vocal):.1f} dBFS")
 

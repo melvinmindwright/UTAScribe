@@ -416,7 +416,8 @@ def run_mms_forced_alignment(
     cfg: PipelineConfig,
     raw_notes: List[RawNote] | None = None,
     pitch_track=None,
-) -> List[AlignedWord]:
+    return_emissions: bool = False,
+):
     """Align English words directly against the lead vocal stem on GPU/CUDA.
 
     v3.8.2 upgrades:
@@ -427,7 +428,7 @@ def run_mms_forced_alignment(
          islands using the already-computed GPU emissions tensor.
     """
     if not words:
-        return []
+        return ([], None) if return_emissions else []
 
     print(f"[Stage 3A] Running GPU forced alignment (MMS_FA) on {len(words)} words ({lead_vocal_wav.name})...")
     import soundfile as sf
@@ -492,6 +493,28 @@ def run_mms_forced_alignment(
                 print(f"          [Recovery] Vocal-island fallback skipped ({exc}); keeping primary alignment.")
 
     print(f"          Aligned {len(aligned)}/{len(words)} words cleanly.")
+    if return_emissions:
+        char_to_id: dict[str, int] = {}
+        try:
+            char_to_id = {str(k).lower(): int(v) for k, v in bundle.get_dict(star=None).items()}
+        except Exception:
+            try:
+                labels = bundle.get_labels(star=None)
+                char_to_id = {str(lbl).lower(): i for i, lbl in enumerate(labels)}
+            except Exception:
+                for ch in "abcdefghijklmnopqrstuvwxyz":
+                    try:
+                        toks = tokenizer([ch])
+                        if toks and toks[0]:
+                            char_to_id[ch] = int(toks[0][0])
+                    except Exception:
+                        pass
+        ctc_payload = {
+            "log_probs": emissions[0].numpy(),
+            "sec_per_frame": float(sec_per_frame),
+            "char_to_id": char_to_id,
+        }
+        return aligned, ctc_payload
     return aligned
 
 

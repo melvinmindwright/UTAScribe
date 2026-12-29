@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Dict, Tuple
 
 
-UTASCRIBE_VERSION = "3.9.8"
+UTASCRIBE_VERSION = "4.0.0-alpha37"
 
 VOICE_RANGE_PRESETS: Dict[str, Tuple[float, float]] = {
     "Low (Bass / Baritone: 60-850 Hz)": (60.0, 850.0),
@@ -54,6 +54,64 @@ COMMON_SYNTHV_SINGERS = [
     "Hayden",
 ]
 
+
+
+def _has_stem_fission_cli() -> bool:
+    """Return True if Meta's stem-fission CLI is installed in the active venv or PATH."""
+    import shutil
+    import sys
+    scripts_dir = Path(sys.executable).resolve().parent
+    for cand in (scripts_dir / "stem-fission.exe", scripts_dir / "stem-fission"):
+        if cand.exists():
+            return True
+    return shutil.which("stem-fission") is not None
+
+
+def detect_hardware_defaults() -> dict:
+    """Inspect CUDA availability, VRAM, and stem-fission availability for optimal first-run defaults."""
+    has_sf = _has_stem_fission_cli()
+    cuda_ok = False
+    vram_gb = 0.0
+    gpu_name = "CPU"
+    try:
+        import torch
+        if torch.cuda.is_available():
+            cuda_ok = True
+            props = torch.cuda.get_device_properties(0)
+            vram_gb = float(props.total_memory) / (1024 ** 3)
+            gpu_name = str(props.name)
+    except Exception:
+        pass
+
+    if cuda_ok and vram_gb >= 10.0 and has_sf:
+        return {
+            "vocal_preset": "stem-fission:v1-Large",
+            "dereverb_fallback_model": "stem-fission:dereverb-v1-Large",
+            "skip_dereverb": False,
+            "summary": f"{gpu_name} ({vram_gb:.0f} GB VRAM) -> CUDA + Stem Fission v1-Large & dereverb-v1-Large",
+        }
+    if cuda_ok and vram_gb >= 6.0 and has_sf:
+        return {
+            "vocal_preset": "stem-fission:v1-Small",
+            "dereverb_fallback_model": "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt",
+            "skip_dereverb": False,
+            "summary": f"{gpu_name} ({vram_gb:.0f} GB VRAM) -> CUDA + Stem Fission v1-Small & Anvuew De-Reverb",
+        }
+    if cuda_ok:
+        return {
+            "vocal_preset": "melband_roformer_big_beta6x.ckpt",
+            "dereverb_fallback_model": "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt",
+            "skip_dereverb": False,
+            "summary": f"{gpu_name} ({vram_gb:.0f} GB VRAM) -> CUDA + BS-RoFormer & Anvuew De-Reverb",
+        }
+    return {
+        "vocal_preset": "melband_roformer_big_beta6x.ckpt",
+        "dereverb_fallback_model": "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt",
+        "skip_dereverb": True,
+        "summary": "CPU mode -> BS-RoFormer (De-Reverb skipped by default for speed)",
+    }
+
+
 @dataclass
 class PipelineConfig:
     """End-to-end configuration for UTAScribe v3.1."""
@@ -70,12 +128,22 @@ class PipelineConfig:
     skip_dereverb: bool = False
     use_deecho_model: bool = False  # v3.0.6: Default to Anvuew De-Reverb (preserves double-tracked choruses); opt-in De-Echo for heavy delay
     consonant_restore_mix: float = 0.18  # Blend high-freq (>3.5 kHz) pre-dereverb consonants for Step 3 alignment
-    vocal_preset: str = "melband_roformer_big_beta6x.ckpt"
+    vocal_preset: str = "auto"  # v4.0-alpha29: auto-selects Stem Fission / RoFormer by GPU VRAM
     karaoke_preset: str = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
     dereverb_model: str = "dereverb-echo_mel_band_roformer_sdr_10.0169.ckpt"
     dereverb_fallback_model: str = (
         "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt"
     )
+
+    def __post_init__(self) -> None:
+        if str(self.vocal_preset).strip().lower() == "auto":
+            hw = detect_hardware_defaults()
+            self.vocal_preset = hw["vocal_preset"]
+            if self.dereverb_fallback_model == "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt":
+                self.dereverb_fallback_model = hw["dereverb_fallback_model"]
+            if hw.get("skip_dereverb") and not self.use_deecho_model:
+                self.skip_dereverb = True
+            print(f"[Hardware Auto-Config] {hw['summary']}")
 
     # Stage 2: Tempo, Neural F0 & Acoustic Expression
     device: str = "cuda"
@@ -117,6 +185,8 @@ class PipelineConfig:
     enable_fcpe_onset_lock: bool = True  # v3.9.0: Lock post-rest & unvoiced-consonant starts to exact FCPE voicing onset
     fcpe_onset_max_shift_ms: float = 55.0  # v3.9.0: Max forward shift to lock onto FCPE voicing onset
     enable_syntactic_boundary_guard: bool = True  # v3.9.4: Local spaCy + line-break syntactic phrase-boundary cross-reference
+    vocal_language: str = "en"  # v4.0.0: Isolated language router ("en" | "ja")
+    jp_aligner_backend: str = "auto"  # v4.0.0: Japanese forced aligner ("auto" | "sofa_ja" | "hubertfa_ja" | "heuristic")
     game_boundary_snap_ms: float = 190.0  # v3.6.1: Snap early word starts to GAME pitch-change note boundaries
     pcenter_max_shift_ms: float = 40.0  # Max forward shift from consonant onset to vowel nucleus
     min_note_ticks: int = 30  # Fallback floor (1/16th of a quarter note at 480 PPQ)
@@ -149,3 +219,9 @@ class PipelineConfig:
     svp_target_off_vocal_lufs: float = -18.0  # v3.9.0: Target instrumental loudness in .svp mix
     enable_ustx_realism_pass: bool = False  # v3.9.0: Optional .ustx breath markers + dynamic velocity pass (off by default)
     export_legacy_ust: bool = True
+
+
+VOCAL_LANGUAGE_PRESETS = {
+    "English (en)": "en",
+    "Japanese (ja — Alpha)": "ja",
+}
