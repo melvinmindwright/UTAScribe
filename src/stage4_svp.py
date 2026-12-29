@@ -198,6 +198,10 @@ def _build_svp_dict(
     for n_i, (pos_tick, dur_tick, tone, lyric) in enumerate(rebalanced):
         onset_b = ticks_to_blicks(pos_tick, resolution)
         dur_b = max(ticks_to_blicks(15, resolution), ticks_to_blicks(dur_tick, resolution))
+        if n_i + 1 < len(rebalanced):
+            next_onset_b = ticks_to_blicks(rebalanced[n_i + 1][0], resolution)
+            if next_onset_b > onset_b and onset_b + dur_b > next_onset_b:
+                dur_b = max(ticks_to_blicks(15, resolution), next_onset_b - onset_b)
         svp_notes.append(
             {
                 "musicalType": "singing",

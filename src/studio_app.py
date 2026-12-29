@@ -1491,6 +1491,12 @@ def build_ui() -> gr.Blocks:
                         lrc_matches_state = gr.State({})
                         lrc_picker = gr.Dropdown(choices=[], label="Matched Lyrics")
 
+                        vocal_lang_dd = gr.Radio(
+                            choices=list(VOCAL_LANGUAGE_PRESETS.keys()),
+                            value=default_vocal_language,
+                            label="Vocal Language",
+                            info="English uses HubertFA/MMS_FA. Japanese uses isolated mora alignment + romaji export.",
+                        )
                         _init_is_ja = VOCAL_LANGUAGE_PRESETS.get(default_vocal_language, "en") == "ja"
                         lyrics_box = gr.Textbox(
                             label="Japanese Lyrics (Kanji, Kana, or Romaji)" if _init_is_ja else "English Lyrics",
@@ -1590,12 +1596,6 @@ def build_ui() -> gr.Blocks:
                             label="Auto-Mix Preset",
                         )
                         with gr.Row():
-                            vocal_lang_dd = gr.Dropdown(
-                                choices=list(VOCAL_LANGUAGE_PRESETS.keys()),
-                                value=default_vocal_language,
-                                label="Vocal Language",
-                                info="English uses HubertFA/MMS_FA. Japanese uses isolated mora alignment + romaji export.",
-                            )
                             voice_preset_dd = gr.Dropdown(
                                 choices=list(VOICE_RANGE_PRESETS.keys()),
                                 value=default_voice,
