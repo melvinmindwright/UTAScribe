@@ -175,14 +175,21 @@ def fix_syntactic_phrase_boundaries(
         cur_aw = out[i]
         next_aw = out[i + 1]
 
-        gap_prev = cur_aw.start_sec - prev_aw.end_sec
+        prev_note_end = prev_aw.end_sec
+        for n in sorted_notes:
+            if n.start_sec <= prev_aw.end_sec + 0.12 and n.end_sec >= prev_aw.start_sec:
+                if n.end_sec > prev_note_end and n.start_sec <= cur_aw.start_sec + 0.05:
+                    prev_note_end = n.end_sec
+        gap_prev = cur_aw.start_sec - prev_note_end
         gap_next = next_aw.start_sec - cur_aw.end_sec
 
-        # Case A: Word glued to previous phrase before a real breath rest (>= 350ms)
-        if gap_prev <= 0.08 and gap_next >= 0.35:
-            is_new_line = (line_indices[i] != line_indices[i - 1]) and (line_indices[i] == line_indices[i + 1])
+        # Case A: Word glued to previous phrase (or stranded on its held-vowel tail) before a breath rest
+        is_new_line = (line_indices[i] != line_indices[i - 1]) and (line_indices[i] == line_indices[i + 1])
+        glued_to_prev = (gap_prev <= 0.18 and gap_next >= 0.35)
+        stranded_on_held_tail = (is_new_line and gap_next >= 0.80 and gap_prev <= 0.45 * gap_next)
+        if glued_to_prev or stranded_on_held_tail:
             b_left, b_right = bonds[i]
-            strong_right_syntax = (b_right >= 0.65 and (b_right - b_left) >= 0.45)
+            strong_right_syntax = (line_indices[i] == line_indices[i + 1] and b_right >= 0.65 and (b_right - b_left) >= 0.45)
 
             if is_new_line or strong_right_syntax:
                 # 1. Hand cur_aw's stolen held tail back to prev_aw

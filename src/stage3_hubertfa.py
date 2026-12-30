@@ -945,6 +945,19 @@ def _build_lrc_line_windows(
         else:
             c_end = min(split_points[m], tail_cap)
 
+        # Trim trailing dead silence off c_end so HubertFA cannot park the last word in empty gaps
+        if has_env and c_end > c_start + 0.50:
+            i_lo = max(0, int(round((max(c_start + 0.25, t_last + 0.25)) / frame_sec)))
+            i_hi = min(len(rms_env) - 1, int(round(c_end / frame_sec)))
+            last_voiced = -1
+            for fi in range(i_hi, i_lo - 1, -1):
+                if rms_env[fi] > sil_thresh:
+                    last_voiced = fi
+                    break
+            if last_voiced >= 0:
+                voiced_end = (last_voiced + 1) * frame_sec + 0.22
+                c_end = min(c_end, max(t_last + 0.45, voiced_end))
+
         # Safety floor if two sections had identical timestamps
         if c_end < c_start + 0.25:
             c_end = min(total_dur, c_start + max(1.2, 0.30 * len(w_idxs)))

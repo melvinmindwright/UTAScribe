@@ -32,7 +32,7 @@ from .config import (
 )
 from .gestalt_cvae import apply_pitch_style_to_ustx, train_gestalt_cvae
 from .gestalt_ingestor import ingest_any_gestalt_folder
-from .lrclib_fetch import search_lrclib_matches
+from .lrclib_fetch import parse_clean_artist_title, search_lrclib_matches, strip_track_and_rip_junk
 from .openutau_cli import (
     DIFFSINGER_EN_PHONEMIZER,
     DIFFSINGER_PITCH_MODES,
@@ -178,40 +178,28 @@ def _strip_track_num(part: str) -> str:
 
 
 def clean_song_title_for_search(filepath: Optional[str]) -> str:
-    """Turn a dropped audio file into a clean 'Artist - Song' LRCLIB query (no track numbers or album)."""
+    """Turn a dropped audio file into a clean 'Artist - Song' LRCLIB query (no track numbers, YT IDs, or album)."""
     if not filepath:
         return ""
     p = Path(filepath)
 
-    # 1. Prefer embedded Artist + Title tags when present (cleanest for MP3/FLAC/M4A)
+    # 1. Prefer embedded Artist + Title tags when present, still stripping track numbers / remaster tags
     tag_artist, tag_title = _read_audio_tags_artist_title(p)
-    if tag_artist and tag_title:
-        return f"{tag_artist} - {tag_title}"
-    if tag_title:
-        return tag_title
+    clean_artist = strip_track_and_rip_junk(tag_artist) if tag_artist else ""
+    clean_title = strip_track_and_rip_junk(tag_title) if tag_title else ""
+    # Guard against tags where Title itself holds the full raw downloader stem
+    if clean_title and ("youtube" in clean_title.lower() or "ytsave" in clean_title.lower()):
+        _, _, parsed_from_tag = parse_clean_artist_title(clean_title)
+        if parsed_from_tag:
+            return f"{clean_artist} - {parsed_from_tag}" if (clean_artist and clean_artist.lower() not in parsed_from_tag.lower()) else parsed_from_tag
+    if clean_artist and clean_title:
+        return f"{clean_artist} - {clean_title}"
+    if clean_title:
+        return clean_title
 
-    # 2. Fallback: smart filename parser returning 'Artist - Song' (or 'Song') with no track numbers
-    stem = p.stem
-    stem = re.sub(r"[\[(][^\])]*[\])]", " ", stem)
-    stem = stem.replace("_", " ")
-    raw_parts = [re.sub(r"\s+", " ", seg).strip() for seg in re.split(r"\s+-\s+", stem)]
-    # Drop pure track-number segments (e.g. '03' in '03 - Somebody That I Used To Know')
-    parts = [seg for seg in raw_parts if seg and not re.fullmatch(r"(?:\d{1,2}[-.])?\d{1,3}", seg)]
-    if not parts:
-        return ""
-
-    if len(parts) >= 3:
-        # Typical 'Artist - Album - 07 Song Title' -> keep first (Artist) and last (Song Title)
-        artist = _strip_track_num(parts[0])
-        title = _strip_track_num(parts[-1])
-        return f"{artist} - {title}" if (artist and title) else (title or artist)
-    if len(parts) == 2:
-        artist = _strip_track_num(parts[0])
-        title = _strip_track_num(parts[1])
-        return f"{artist} - {title}" if (artist and title) else (title or artist)
-
-    return _strip_track_num(parts[0])
-
+    # 2. Fallback: smart filename parser stripping downloader prefixes, YT IDs, track numbers, album, and _vbr tags
+    _, _, clean_q = parse_clean_artist_title(p.stem)
+    return clean_q
 
 def find_latest_rendered_wav(ustx_path_str: str) -> Optional[Path]:
     """Auto-locate the newest rendered vocal WAV in the active project folder or Vocal/ subfolder."""
@@ -1645,7 +1633,7 @@ def build_ui() -> gr.Blocks:
                                 value=default_expr_preset,
                                 label="Expression Curve Preset",
                             )
-                            expr_strength_sl = gr.Slider(0.0, 1.0, value=0.75, step=0.05, label="Expression Strength")
+                            expr_strength_sl = gr.Slider(0.0, 1.0, value=0.0, step=0.05, label="Expression Strength")
                         with gr.Row():
                             deecho_cb = gr.Checkbox(value=False, label="De-Echo RoFormer (Opt-in for Heavy Delay)")
                             pcenter_cb = gr.Checkbox(value=True, label="P-Center Vowel-Onset Snap")

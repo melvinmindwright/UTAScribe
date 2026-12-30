@@ -1,4 +1,4 @@
-# UTAScribe v3.8.1-alpha — Isolated Windows CUDA 12 Dependencies
+# UTAScribe v3.1 — Isolated RTX 4090 Dependencies
 # Core audio & separation (Dereverb-Echo Mel-Band RoFormer + BS-RoFormer)
 audio-separator[gpu]>=0.24.0
 soundfile>=0.12.1
@@ -12,16 +12,14 @@ swift-f0>=0.1.0
 pyworld>=0.3.4
 beat-this>=0.1.0
 
-# Stage 3: Forced Lyric Alignment (MMS_FA + experimental HubertFA) & Lyrics
+# Stage 3 & Lyrics
 g2p-en>=2.1.0
-transformers>=4.44.0,<4.49.0
-safetensors>=0.4.3
-huggingface-hub>=0.24.0
-faster-whisper>=1.0.3
 
 # Stage 5: Auto-Mix & Vocal Punch (C++ VST3 DSP engine + ITU-R BS.1770 LUFS)
 pedalboard>=0.9.20
 pyloudnorm>=0.2.0
 
-# Studio GUI
+# Studio GUI & QA
 gradio>=4.44.0,<6.0.0
+transformers>=4.44.0,<4.49.0
+faster-whisper>=1.0.3

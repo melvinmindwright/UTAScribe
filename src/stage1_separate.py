@@ -223,7 +223,7 @@ def _build_separator(
             "segment_size": 256,
             "override_model_segment_size": False,
             "batch_size": batch_size,
-            "overlap": 8,
+            "overlap": 4,
             "pitch_shift": 0,
         }
         accel_kwargs["mdx_params"] = {
@@ -391,6 +391,20 @@ def separate_and_clean_vocals(
     lead_dry_target = work_dir / "lead_dry.wav"
     lead_align_target = work_dir / "lead_align.wav"
     raw_vocals_clean = stems_dir / "raw_vocals.wav"
+
+    if song_path.suffix.lower() not in (".wav", ".flac", ".mp3", ".ogg"):
+        import subprocess
+        conv_wav = work_dir / "stems" / f"{song_path.stem}_input.wav"
+        conv_wav.parent.mkdir(parents=True, exist_ok=True)
+        if not conv_wav.exists():
+            print(f"          [Stage 1] Converting {song_path.suffix} -> WAV via ffmpeg...")
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", str(song_path), "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(conv_wav)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        song_path = conv_wav
 
     if cfg.vocal_only:
         shutil.copy2(song_path, lead_dry_target)

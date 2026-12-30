@@ -2777,6 +2777,332 @@ def _post_mapping_stage3b_cleanup(
                         nxt_g[0].duration_tick -= tk_g
                         _sync_note_times(nxt_g[0])
 
+    # --- Pass 3E: Post-mapping line-start island rescue ---
+    # Catches a new-line word glued to the previous line's held tail before a real breath rest
+    # (e.g., "goodbyes + | i ... [rest] ... don't" or "fly | clipped ... [rest] ... wings")
+    # and slides it across the rest to sit flush against its own phrase.
+    if word_line_indices and len(groups) >= 3:
+        island_rescued = 0
+        for i in range(1, len(groups) - 1):
+            g_prev = groups[i - 1]
+            g_cur = groups[i]
+            g_nxt = groups[i + 1]
+            if len(g_cur) != 1 or g_prev[0].word_index < 0 or g_cur[0].word_index < 0 or g_nxt[0].word_index < 0:
+                continue
+            li_prev = word_line_indices.get(g_prev[0].word_index, -1)
+            li_cur = word_line_indices.get(g_cur[0].word_index, -2)
+            li_nxt = word_line_indices.get(g_nxt[0].word_index, -3)
+            if li_cur == li_prev or li_cur != li_nxt:
+                continue
+            cur_n = g_cur[0]
+            prev_tail = g_prev[-1]
+            nxt_head = g_nxt[0]
+            gap_prev_ms = (cur_n.start_sec - prev_tail.end_sec) * 1000.0
+            gap_next_ms = (nxt_head.start_sec - cur_n.end_sec) * 1000.0
+            glued_tail_steal = (gap_prev_ms <= 120.0 and gap_next_ms >= 350.0)
+            stranded_island = (
+                gap_next_ms >= 800.0
+                and gap_prev_ms < 0.35 * gap_next_ms
+                and (cur_n.word_index in fallback_word_indices or gap_prev_ms <= 350.0)
+            )
+            if glued_tail_steal or stranded_island:
+                # 1. Only return the stolen tail to prev_tail when cur_n was actually glued to it
+                if glued_tail_steal:
+                    if cur_n.tone == prev_tail.tone:
+                        prev_tail.duration_tick = max(
+                            prev_tail.duration_tick,
+                            (cur_n.position_tick + cur_n.duration_tick) - prev_tail.position_tick,
+                        )
+                        _sync_note_times(prev_tail)
+                    else:
+                        g_prev.append(
+                            AlignedNote(
+                                position_tick=cur_n.position_tick,
+                                duration_tick=cur_n.duration_tick,
+                                tone=cur_n.tone,
+                                lyric="+~",
+                                start_sec=cur_n.start_sec,
+                                end_sec=cur_n.end_sec,
+                                word_index=prev_tail.word_index,
+                                confidence=prev_tail.confidence,
+                            )
+                        )
+                # 2. Slide cur_n across the breath rest to sit flush before nxt_head
+                orig_ms = max(160.0, (cur_n.end_sec - cur_n.start_sec) * 1000.0)
+                place_ms = min(orig_ms, 360.0, max(160.0, gap_next_ms - 120.0))
+                tk_dur = max(60, time_axis.ms_to_ticks(place_ms, at_tick=nxt_head.position_tick))
+                new_pos = max(g_prev[-1].position_tick + g_prev[-1].duration_tick + 60, nxt_head.position_tick - tk_dur)
+                cur_n.position_tick = new_pos
+                cur_n.duration_tick = max(60, nxt_head.position_tick - new_pos)
+                cur_n.tone = nxt_head.tone
+                _sync_note_times(cur_n)
+                island_rescued += 1
+        if island_rescued > 0:
+            print(f"          [Stage 3B] Post-mapping island rescue moved {island_rescued} stranded line-start word(s).")
+
+    # --- Pass 3F: Bloated article handoff & short function-word pitch-spike clamp ---
+    _ARTICLES_3F = frozenset({"a", "an", "the"})
+    _FUNC_SPIKE_3F = frozenset({"a", "an", "the", "on", "in", "of", "to", "at", "by", "for", "and", "or"})
+    for i in range(len(groups) - 1):
+        g_cur = groups[i]
+        g_nxt = groups[i + 1]
+        if len(g_cur) == 1 and g_cur[0].word_index >= 0 and g_nxt[0].word_index >= 0:
+            cur_n = g_cur[0]
+            w_txt = cur_n.lyric.strip().lower()
+            cur_ms = (cur_n.end_sec - cur_n.start_sec) * 1000.0
+            gap_ms = (g_nxt[0].start_sec - cur_n.end_sec) * 1000.0
+            # 3F-1: Bloated article (>= 650ms) stealing the first syllable's pitch from a following 2-syl word
+            if (
+                w_txt in _ARTICLES_3F
+                and cur_ms >= 650.0
+                and -5.0 <= gap_ms <= 35.0
+                and len(g_nxt) == 2
+                and g_nxt[0].tone == g_nxt[1].tone
+                and g_nxt[0].tone != cur_n.tone
+            ):
+                cap_tk = max(60, time_axis.ms_to_ticks(200.0, at_tick=cur_n.position_tick))
+                orig_cur_end = cur_n.position_tick + cur_n.duration_tick
+                if orig_cur_end - (cur_n.position_tick + cap_tk) >= 120:
+                    cur_n.duration_tick = cap_tk
+                    _sync_note_times(cur_n)
+                    # Merge g_nxt's two flat notes into syllable 2 ('+'), and give the stolen pitch to syllable 1
+                    nxt_end = g_nxt[1].position_tick + g_nxt[1].duration_tick
+                    stolen_pos = cur_n.position_tick + cur_n.duration_tick
+                    g_nxt[1].position_tick = g_nxt[0].position_tick
+                    g_nxt[1].duration_tick = max(60, nxt_end - g_nxt[0].position_tick)
+                    _sync_note_times(g_nxt[1])
+                    g_nxt[0].position_tick = stolen_pos
+                    g_nxt[0].duration_tick = max(60, g_nxt[1].position_tick - stolen_pos)
+                    g_nxt[0].tone = cur_n.tone
+                    _sync_note_times(g_nxt[0])
+
+    # 3F-2: Clamp sharp V/^ pitch spikes on short (<= 220ms) function words (e.g. bound 65 -> on 68 -> a 63)
+    for i in range(1, len(groups) - 1):
+        g_cur = groups[i]
+        if len(g_cur) != 1 or g_cur[0].word_index < 0:
+            continue
+        cur_n = g_cur[0]
+        if cur_n.lyric.strip().lower() not in _FUNC_SPIKE_3F:
+            continue
+        cur_ms = (cur_n.end_sec - cur_n.start_sec) * 1000.0
+        if cur_ms > 220.0:
+            continue
+        p_prev = groups[i - 1][-1].tone
+        p_next = groups[i + 1][0].tone
+        d_prev = cur_n.tone - p_prev
+        d_next = cur_n.tone - p_next
+        if (d_prev >= 3 and d_next >= 4) or (d_prev <= -3 and d_next <= -4):
+            cur_n.tone = p_prev
+
+    # --- Pass 3G: Function-word continuation handoff & same-line melisma unpack ---
+    _is_en_3g = str(getattr(locals().get("cfg"), "vocal_language", "en") or "en").lower().startswith("en")
+    _FUNC_HANDOFF_3G = (
+        frozenset({"and", "or", "but", "if", "so", "to", "in", "of", "on", "the", "a", "an", "for", "with"})
+        if _is_en_3g else frozenset()
+    )
+    for i in range(len(groups) - 1):
+        g_cur = groups[i]
+        g_nxt = groups[i + 1]
+        if len(g_cur) == 2 and g_cur[0].word_index >= 0 and g_nxt[0].word_index >= 0:
+            w_txt = g_cur[0].lyric.strip().lower()
+            if (
+                w_txt in _FUNC_HANDOFF_3G
+                and g_cur[1].lyric in ("-", "+~")
+                and g_cur[1].tone == g_nxt[0].tone
+                and g_cur[1].tone != g_cur[0].tone
+            ):
+                gap_ms = (g_nxt[0].start_sec - g_cur[1].end_sec) * 1000.0
+                if -5.0 <= gap_ms <= 80.0:
+                    stolen = g_cur.pop(1)
+                    nxt_end = g_nxt[0].position_tick + g_nxt[0].duration_tick
+                    g_nxt[0].position_tick = stolen.position_tick
+                    g_nxt[0].duration_tick = max(60, nxt_end - stolen.position_tick)
+                    _sync_note_times(g_nxt[0])
+
+    # 3G-2: Same-line stolen-melisma unpack across long rest (>= 1.5s)
+    if word_line_indices and len(groups) >= 3:
+        unpacked_count = 0
+        for i in range(len(groups) - 1):
+            g_src = groups[i]
+            if len(g_src) < 3 or g_src[0].word_index < 0:
+                continue
+            if not all(n.lyric in ("-", "+~") for n in g_src[1:]):
+                continue
+            src_li = word_line_indices.get(g_src[0].word_index, -1)
+            gap_after_ms = (groups[i + 1][0].start_sec - g_src[-1].end_sec) * 1000.0
+            if gap_after_ms < 1500.0:
+                continue
+            stranded = []
+            for j in range(i + 1, min(len(groups), i + 1 + len(g_src) - 1)):
+                gj = groups[j]
+                if len(gj) == 1 and gj[0].word_index >= 0 and word_line_indices.get(gj[0].word_index, -2) == src_li:
+                    stranded.append(gj)
+                else:
+                    break
+            if len(stranded) >= 2:
+                k = len(stranded)
+                last_orig_end_sec = stranded[-1][0].end_sec
+                donor_notes = g_src[1 : 1 + k]
+                del g_src[1 : 1 + k]
+                for gj, dn in zip(stranded, donor_notes):
+                    gj[0].position_tick = dn.position_tick
+                    gj[0].duration_tick = dn.duration_tick
+                    gj[0].tone = dn.tone
+                    _sync_note_times(gj[0])
+                unpacked_count += k
+
+                # Also pull back a complete short trailing line (1-3 words, e.g. "she sang")
+                # that was glued (<= 300ms) to the displaced words across the instrumental break.
+                after_idx = i + 1 + k
+                if after_idx < len(groups) and groups[after_idx][0].word_index >= 0:
+                    trail_gap_ms = (groups[after_idx][0].start_sec - last_orig_end_sec) * 1000.0
+                    trail_li = word_line_indices.get(groups[after_idx][0].word_index, -3)
+                    if -20.0 <= trail_gap_ms <= 300.0 and trail_li != src_li:
+                        trail_groups = []
+                        t_idx = after_idx
+                        while t_idx < len(groups) and len(trail_groups) <= 3:
+                            gt = groups[t_idx]
+                            if gt[0].word_index >= 0 and word_line_indices.get(gt[0].word_index, -4) == trail_li:
+                                trail_groups.append(gt)
+                                t_idx += 1
+                            else:
+                                break
+                        # Only pull if it's a complete standalone short line (1-3 words)
+                        if 1 <= len(trail_groups) <= 3 and all(len(gt) == 1 for gt in trail_groups):
+                            cursor_tk = stranded[-1][0].position_tick + stranded[-1][0].duration_tick + max(60, time_axis.ms_to_ticks(120.0, at_tick=stranded[-1][0].position_tick))
+                            for gt in trail_groups:
+                                dur_ms = min(650.0, max(180.0, (gt[0].end_sec - gt[0].start_sec) * 1000.0))
+                                dur_tk = max(60, time_axis.ms_to_ticks(dur_ms, at_tick=cursor_tk))
+                                gt[0].position_tick = cursor_tk
+                                gt[0].duration_tick = dur_tk
+                                _sync_note_times(gt[0])
+                                cursor_tk += dur_tk
+                            unpacked_count += len(trail_groups)
+        if unpacked_count > 0:
+            print(f"          [Stage 3B] Unpacked {unpacked_count} same-line word(s) from stolen melisma tail(s).")
+
+
+    # --- Pass 3H: Multi-word line-prefix rescue & interior '+' octave-drop clamp ---
+    # 3H-1: Rescue 2-3 word line-start prefixes glued to the previous line's tail before a >=1.5s rest
+    # when the rest of the same lyric line sits on the other side of the break.
+    if word_line_indices and len(groups) >= 4:
+        prefix_rescued = 0
+        i = 1
+        while i < len(groups) - 2:
+            g_prev = groups[i - 1]
+            g_start = groups[i]
+            if g_prev[0].word_index < 0 or g_start[0].word_index < 0:
+                i += 1
+                continue
+            li_prev = word_line_indices.get(g_prev[0].word_index, -1)
+            li_cur = word_line_indices.get(g_start[0].word_index, -2)
+            if li_cur == li_prev:
+                i += 1
+                continue
+            gap_prev_ms = (g_start[0].start_sec - g_prev[-1].end_sec) * 1000.0
+            if gap_prev_ms > 120.0:
+                i += 1
+                continue
+
+            # Collect 2-3 consecutive 1-note words on li_cur before a >=1.5s rest
+            prefix = []
+            j = i
+            while j < len(groups) and len(prefix) < 3:
+                gj = groups[j]
+                if len(gj) != 1 or gj[0].word_index < 0 or word_line_indices.get(gj[0].word_index, -3) != li_cur:
+                    break
+                if prefix and (gj[0].start_sec - prefix[-1][0].end_sec) * 1000.0 > 250.0:
+                    break
+                prefix.append(gj)
+                j += 1
+
+            if len(prefix) >= 2 and j < len(groups) and groups[j][0].word_index >= 0:
+                gap_after_ms = (groups[j][0].start_sec - prefix[-1][0].end_sec) * 1000.0
+                if gap_after_ms >= 1500.0 and word_line_indices.get(groups[j][0].word_index, -4) == li_cur:
+                    # Collect the remaining groups on li_cur after the break
+                    post_groups = []
+                    m = j
+                    while m < len(groups) and groups[m][0].word_index >= 0 and word_line_indices.get(groups[m][0].word_index, -5) == li_cur:
+                        post_groups.append(groups[m])
+                        m += 1
+                    # Drop synthetic fallback notes (no real GAME pitch) before redistributing
+                    _fb_times = []
+                    for _fl in (locals().get("flags") or []):
+                        if isinstance(_fl, dict) and _fl.get("reason") == "no_pitch_note_detected_fallback_inserted":
+                            _t = _fl.get("time_sec")
+                            if _t is not None:
+                                _fb_times.append(float(_t))
+                    _raw_post = [n for g in post_groups for n in g]
+                    post_notes = [
+                        n for n in _raw_post
+                        if not getattr(n, "is_fallback", False)
+                        and not (len(_raw_post) > 1 and any(abs(n.start_sec - _ft) <= 0.08 for _ft in _fb_times))
+                    ]
+                    if not post_notes:
+                        post_notes = _raw_post
+                    all_line_groups = prefix + post_groups
+                    # If dropping a fallback left 1 fewer real note than words, split the longest real note
+                    if len(post_notes) == len(all_line_groups) - 1 and len(post_notes) >= 2:
+                        import copy as _copy_3h
+                        _li_max = max(range(len(post_notes)), key=lambda idx: post_notes[idx].duration_tick)
+                        _orig = post_notes[_li_max]
+                        _half = max(60, _orig.duration_tick // 2)
+                        _rem = max(60, _orig.duration_tick - _half)
+                        _orig.duration_tick = _half
+                        _sync_note_times(_orig)
+                        _dup = _copy_3h.copy(_orig)
+                        _dup.position_tick = _orig.position_tick + _half
+                        _dup.duration_tick = _rem
+                        _sync_note_times(_dup)
+                        post_notes.insert(_li_max + 1, _dup)
+                    if len(post_notes) >= len(all_line_groups) and all(len(g) == 1 or all(x.lyric in ("-", "+~") for x in g[1:]) for g in post_groups):
+                        # Redistribute post-break notes across the full line
+                        for idx_g, gg in enumerate(all_line_groups):
+                            dn = post_notes[idx_g]
+                            gg[0].position_tick = dn.position_tick
+                            gg[0].duration_tick = dn.duration_tick
+                            gg[0].tone = dn.tone
+                            _sync_note_times(gg[0])
+                            if len(gg) > 1:
+                                del gg[1:]
+                        # Attach any leftover trailing '-' notes to the last word of the line
+                        for extra_n in post_notes[len(all_line_groups):]:
+                            extra_n.word_index = all_line_groups[-1][0].word_index
+                            extra_n.lyric = "-"
+                            all_line_groups[-1].append(extra_n)
+                    else:
+                        # Slide prefix flush before the first post-break word
+                        anchor_tk = post_groups[0][0].position_tick
+                        anchor_tone = post_groups[0][0].tone
+                        step_tk = max(60, time_axis.ms_to_ticks(220.0, at_tick=anchor_tk))
+                        start_tk = max(g_prev[-1].position_tick + g_prev[-1].duration_tick + 60, anchor_tk - step_tk * len(prefix))
+                        for idx_p, gp in enumerate(prefix):
+                            gp[0].position_tick = start_tk + idx_p * step_tk
+                            gp[0].duration_tick = step_tk
+                            gp[0].tone = anchor_tone
+                            _sync_note_times(gp[0])
+                    prefix_rescued += len(prefix)
+                    i = m
+                    continue
+            i += 1
+        if prefix_rescued > 0:
+            print(f"          [Stage 3B] Multi-word prefix rescue moved {prefix_rescued} stranded word(s) across instrumental break.")
+
+    # 3H-2: Clamp single-syllable ~1-octave downward pitch glitches on interior '+' syllables
+    # (e.g., "following" dropping 65 -> 53 -> 62)
+    oct_fixed = 0
+    for g in groups:
+        if len(g) >= 3:
+            for m in range(1, len(g) - 1):
+                if g[m].lyric == "+":
+                    d_prev = g[m - 1].tone - g[m].tone
+                    d_next = g[m + 1].tone - g[m].tone
+                    if 10 <= d_prev <= 14 and 8 <= d_next <= 14:
+                        g[m].tone += 12
+                        oct_fixed += 1
+    if oct_fixed > 0:
+        print(f"          [Stage 3B] Clamped {oct_fixed} interior-syllable octave-drop glitch(es).")
+
     # --- Pass 4 (v3.9.6): Line-boundary breath carve ---
     # When a held phrase-ending note (>= 600ms) is glued (< 60ms gap) directly into the next lyric line
     # (e.g. "again | a night turns"), trim 100ms off the tail for a clean breath reset.
@@ -3277,10 +3603,14 @@ def cross_reference_lyrics_and_notes(
         prev_end = prev.position_tick + prev.duration_tick
 
         if note.lyric == "+~" and note.tone == prev.tone and note.word_index == prev.word_index:
-            new_end = max(prev_end, note.position_tick + note.duration_tick)
-            prev.duration_tick = new_end - prev.position_tick
-            prev.end_sec = max(prev.end_sec, note.end_sec)
-            continue
+            max_same_gap = time_axis.ms_to_ticks(
+                max(40.0, float(cfg.max_continuation_gap_ms)), at_tick=prev.position_tick
+            )
+            if (note.position_tick - prev_end) <= max_same_gap:
+                new_end = max(prev_end, note.position_tick + note.duration_tick)
+                prev.duration_tick = new_end - prev.position_tick
+                prev.end_sec = max(prev.end_sec, note.end_sec)
+                continue
 
         min_t = _effective_min_ticks(time_axis, prev.position_tick, cfg)
         if note.position_tick < prev_end:
@@ -3570,5 +3900,175 @@ def cross_reference_lyrics_and_notes(
     if pileup_clusters > 0:
         print(f"          [Stage 3B] Flagged {pileup_clusters} possible lyric/ad-lib pileup cluster(s).")
 
+    flags.sort(key=lambda f: f.time_sec)
+    # --- Pass 3I: Windowed + FCPE-Guarded Soft Scale-Snapper & Coalescer (v4) ---
+    _w_syls = {aw.word.index: max(1, int(getattr(aw.word, "syllables", 1) or 1)) for aw in aligned_words}
+    _gi = 0
+    while _gi < len(cleaned):
+        _wj = getattr(cleaned[_gi], "word_index", -1)
+        _gk = _gi + 1
+        while _gk < len(cleaned) and _wj >= 0 and getattr(cleaned[_gk], "word_index", -2) == _wj:
+            _gk += 1
+        _grp = cleaned[_gi:_gk]
+        if _wj >= 0 and _w_syls.get(_wj, 1) == 1 and len(_grp) >= 3:
+            _tns = [int(n.tone) for n in _grp if getattr(n, "tone", 0) > 0]
+            if _tns and (max(_tns) - min(_tns)) >= 7 and _tns[-1] == max(_tns):
+                _hi = max(_tns)
+                for _gn in _grp:
+                    if 0 < int(_gn.tone) <= _hi - 7:
+                        _gn.tone = _hi
+        _gi = _gk
+
+    _vn = [n for n in cleaned if getattr(n, "tone", 0) > 0]
+    if len(_vn) >= 12:
+        _NN = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+        _KM = (6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88)
+        _Km = (6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17)
+        def _ks(h):
+            mh, bs, br, bm = sum(h) / 12.0, -1e9, 0, "major"
+            for r in range(12):
+                for mn, pr in (("major", _KM), ("minor", _Km)):
+                    mp = sum(pr) / 12.0
+                    dh = sum((h[k] - mh) ** 2 for k in range(12)) ** 0.5
+                    dp = sum((pr[k] - mp) ** 2 for k in range(12)) ** 0.5
+                    c = sum((h[(r + k) % 12] - mh) * (pr[k] - mp) for k in range(12)) / (dh * dp) if dh * dp > 0 else 0.0
+                    if c > bs:
+                        bs, br, bm = c, r, mn
+            ivs = (0, 2, 4, 5, 7, 9, 11) if bm == "major" else (0, 2, 3, 5, 7, 8, 10)
+            return {(br + iv) % 12 for iv in ivs}, f"{_NN[br]} {bm}", bs
+
+        _ot = [int(n.tone) for n in _vn]
+        _du = [max(0.05, float(n.end_sec - n.start_sec)) for n in _vn]
+        _md = [0.5 * (float(n.start_sec) + float(n.end_sec)) for n in _vn]
+        _on = [str(getattr(n, "lyric", "")) not in ("+", "+~", "-") for n in _vn]
+
+        _hf0 = pitch_track is not None and getattr(pitch_track, "timestamps", None) is not None and pitch_track.timestamps.size > 0
+        _cms, _cfs, _sol = [None] * len(_vn), [0.0] * len(_vn), [False] * len(_vn)
+        if _hf0:
+            _ts = np.asarray(pitch_track.timestamps, dtype=np.float64)
+            _hz = np.asarray(pitch_track.pitch_hz, dtype=np.float64)
+            _cf = np.asarray(pitch_track.confidence, dtype=np.float64)
+            _cff = max(0.25, float(cfg.f0_confidence_threshold) * 0.6)
+            for _i, _n in enumerate(_vn):
+                _tr = min(0.035, _du[_i] * 0.15)
+                _t0, _t1 = (float(_n.start_sec) + _tr, float(_n.end_sec) - _tr) if _du[_i] > 2 * _tr else (float(_n.start_sec), float(_n.end_sec))
+                _a, _b = int(np.searchsorted(_ts, _t0, "left")), int(np.searchsorted(_ts, _t1, "right"))
+                if _b > _a:
+                    _hs, _cs = _hz[_a:_b], _cf[_a:_b]
+                    _ok = (_hs >= cfg.fmin_hz) & (_hs <= cfg.fmax_hz) & (_cs >= _cff)
+                    if np.any(_ok):
+                        _cms[_i] = 69.0 + 12.0 * float(np.log2(max(float(np.median(_hs[_ok])), 1e-3) / 440.0))
+                        _cfs[_i] = float(np.median(_cs[_ok]))
+                        _sol[_i] = abs(_cms[_i] - float(_ot[_i])) <= 0.35 and _cfs[_i] >= 0.65
+
+        _gh = [0.0] * 12
+        for _i, _t in enumerate(_ot):
+            _gh[_t % 12] += _du[_i]
+        _gpcs, _gkey, _gr = _ks(_gh)
+        _fbt = [float(fl.time_sec) for fl in flags if getattr(fl, "reason", "") == "no_pitch_note_detected_fallback_inserted"]
+        _w2d = {aw.word.index: aw.word.display for aw in aligned_words}
+        _snap, _kept = 0, 0
+
+        for _ix, _n in enumerate(_vn):
+            _m, _mt, _ds = _ot[_ix], _md[_ix], max(0.01, float(_n.end_sec - _n.start_sec))
+            _lb, _rb = _mt - 14.0, _mt + 14.0
+            for _k in range(_ix, 0, -1):
+                if float(_vn[_k].start_sec) - float(_vn[_k - 1].end_sec) >= 3.5:
+                    _lb = max(_lb, float(_vn[_k].start_sec) - 0.1); break
+            for _k in range(_ix, len(_vn) - 1):
+                if float(_vn[_k + 1].start_sec) - float(_vn[_k].end_sec) >= 3.5:
+                    _rb = min(_rb, float(_vn[_k].end_sec) + 0.1); break
+
+            _lh, _ls, _lso, _ltn = [0.0] * 12, [0] * 12, [0] * 12, 0
+            for _j, _mm in enumerate(_md):
+                if _lb <= _mm <= _rb:
+                    _pc = _ot[_j] % 12
+                    _lh[_pc] += _du[_j]; _ltn += 1
+                    if _sol[_j]:
+                        _ls[_pc] += 1
+                        if _on[_j]:
+                            _lso[_pc] += 1
+
+            _lpcs, _lkey, _lr = _ks(_lh) if _ltn >= 8 else (_gpcs, _gkey, _gr)
+            if _lkey == "A major" and _gh[7] > _gh[8] * 3.0:
+                _lpcs, _lkey = {(2 + iv) % 12 for iv in (0, 2, 4, 5, 7, 9, 11)}, "D major"
+            if (_m % 12) in _lpcs or (_ls[_m % 12] >= 3 and _lso[_m % 12] >= 2):
+                continue
+
+            _cm, _mcf = _cms[_ix], _cfs[_ix]
+            _pt = int(_vn[_ix - 1].tone) if _ix > 0 else None
+            _nt = _ot[_ix + 1] if _ix + 1 < len(_vn) else None
+            _gap_next = (float(_vn[_ix + 1].start_sec) - float(_n.end_sec)) if _ix + 1 < len(_vn) else 2.0
+            _wd = _w2d.get(getattr(_n, "word_index", -1), _n.lyric)
+            _lbl = _wd if _n.lyric == _wd else f"{_wd} ({_n.lyric})"
+            _bar, _beat = time_axis.tick_to_bar_beat(int(getattr(_n, "position_tick", time_axis.sec_to_tick(_n.start_sec))))
+            _onm = f"{_NN[_m % 12]}{(_m // 12) - 1}"
+
+            # Eureka A: 3rd-harmonic / octave ghost rescue when FCPE locks dead-center onto an in-scale lower fundamental
+            if _cm is not None and _mcf >= 0.70:
+                _fm = int(round(_cm))
+                if (_fm % 12) in _lpcs and abs(_cm - float(_fm)) <= 0.22 and 5 <= (_m - _fm) <= 13:
+                    if _gap_next >= 0.50 or (_pt is not None and abs(_pt - _fm) <= 3) or (_nt is not None and abs(_nt - _fm) <= 3):
+                        _n.tone = _fm; _snap += 1
+                        _nnm = f"{_NN[_fm % 12]}{(_fm // 12) - 1}"
+                        flags.append(AlignmentFlag(bar=_bar, beat=round(float(_beat), 2), time_sec=round(float(_n.start_sec), 3), word=_lbl, confidence=round(float(_lr), 3), reason=f"harmonic_ghost_rescued ({_onm}->{_nnm}, f0={_cm:.2f}, local_key={_lkey})"))
+                        continue
+
+            _cands = [d for d in (-1, 1) if ((_m + d) % 12) in _lpcs]
+            if not _cands:
+                continue
+            _same_h = (_cm is not None) and (abs(_cm - float(_m)) <= 1.75)
+            _is_fb = any(abs(float(_n.start_sec) - ft) <= 0.08 for ft in _fbt)
+
+            if _same_h and abs(_cm - float(_m)) <= 0.16 and _ds >= 0.34 and _mcf >= 0.78 and _ls[_m % 12] >= 2 and not _is_fb and _on[_ix]:
+                _kept += 1
+                flags.append(AlignmentFlag(bar=_bar, beat=round(float(_beat), 2), time_sec=round(float(_n.start_sec), 3), word=_lbl, confidence=round(float(_lr), 3), reason=f"out_of_scale_kept_intentional ({_onm}, f0={_cm:.2f}, local_key={_lkey})"))
+                continue
+
+            _kr = _NN.index(_lkey.split()[0])
+            def _sc(d):
+                tm = _m + d
+                c = abs(float(tm) - _cm) * 2.2 if _same_h else 0.0
+                c += (-0.40 if _pt == tm else (min(abs(tm - _pt), 6) * 0.06 if _pt is not None else 0.0))
+                c += (-0.40 if _nt == tm else (min(abs(tm - _nt), 6) * 0.06 if _nt is not None else 0.0))
+                rp = (tm - _kr) % 12
+                return c - (0.12 if rp in (0, 7) else (0.06 if rp in (3, 4) else 0.0))
+
+            _bd = min(_cands, key=_sc)
+            _tm = _m + _bd
+            if _same_h and ((_cm - float(_m)) * float(_bd) < -0.25) and not _is_fb and _ds >= 0.28:
+                _kept += 1
+                flags.append(AlignmentFlag(bar=_bar, beat=round(float(_beat), 2), time_sec=round(float(_n.start_sec), 3), word=_lbl, confidence=round(float(_lr), 3), reason=f"out_of_scale_kept_f0_opposite ({_onm}, f0={_cm:.2f}, local_key={_lkey})"))
+                continue
+
+            _n.tone = int(_tm); _snap += 1
+            _nnm = f"{_NN[_tm % 12]}{(_tm // 12) - 1}"
+            _fs = f", f0={_cm:.2f}" if _cm is not None else ""
+            flags.append(AlignmentFlag(bar=_bar, beat=round(float(_beat), 2), time_sec=round(float(_n.start_sec), 3), word=_lbl, confidence=round(float(_lr), 3), reason=f"out_of_scale_snapped ({_onm}->{_nnm}{_fs}, local_key={_lkey})"))
+
+        # Eureka B: Post-snap unison coalescer + micro-syllable breather
+        _merged, _coal_cnt = [], 0
+        for _cn in cleaned:
+            if _merged:
+                _pv = _merged[-1]
+                _same_w = getattr(_cn, "word_index", -1) >= 0 and getattr(_cn, "word_index", -1) == getattr(_pv, "word_index", -2)
+                _contig = int(_cn.position_tick) <= int(_pv.position_tick) + int(_pv.duration_tick) + 24
+                if _same_w and _contig and str(getattr(_cn, "lyric", "")) in ("-", "+~"):
+                    if int(_cn.tone) == int(_pv.tone):
+                        _pv.duration_tick = (int(_cn.position_tick) + int(_cn.duration_tick)) - int(_pv.position_tick)
+                        _pv.end_sec = float(_cn.end_sec)
+                        _coal_cnt += 1
+                        continue
+                    # Give <90ms '+' syllables breathing room from a >320ms trailing '-' slur
+                    if str(getattr(_pv, "lyric", "")) == "+" and (float(_pv.end_sec) - float(_pv.start_sec)) < 0.090 and (float(_cn.end_sec) - float(_cn.start_sec)) > 0.320:
+                        _new_end = min(float(_pv.start_sec) + 0.140, float(_cn.end_sec) - 0.160)
+                        _ntk = int(time_axis.sec_to_tick(_new_end))
+                        if _ntk > int(_pv.position_tick) + 40 and (int(_cn.position_tick) + int(_cn.duration_tick)) - _ntk >= 60:
+                            _old_end_tk = int(_cn.position_tick) + int(_cn.duration_tick)
+                            _pv.duration_tick = _ntk - int(_pv.position_tick); _pv.end_sec = _new_end
+                            _cn.position_tick = _ntk; _cn.duration_tick = _old_end_tk - _ntk; _cn.start_sec = _new_end
+            _merged.append(_cn)
+        cleaned[:] = _merged
+        print(f"          [Stage 3B] Eureka v4 (global={_gkey}, r={_gr:.2f}): fixed {_snap} pitch(es), coalesced {_coal_cnt} unison split(s), kept {_kept} accidental(s).")
     flags.sort(key=lambda f: f.time_sec)
     return cleaned, flags

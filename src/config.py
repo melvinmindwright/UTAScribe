@@ -85,10 +85,10 @@ def detect_hardware_defaults() -> dict:
 
     if cuda_ok and vram_gb >= 10.0 and has_sf:
         return {
-            "vocal_preset": "stem-fission:v1-Large",
-            "dereverb_fallback_model": "stem-fission:dereverb-v1-Large",
+            "vocal_preset": "melband_roformer_big_beta6x.ckpt",
+            "dereverb_fallback_model": "stem-fission:dereverb-v1-Small",
             "skip_dereverb": False,
-            "summary": f"{gpu_name} ({vram_gb:.0f} GB VRAM) -> CUDA + Stem Fission v1-Large & dereverb-v1-Large",
+            "summary": f"{gpu_name} ({vram_gb:.0f} GB VRAM) -> CUDA + Stem Fission v1-Large & dereverb-v1-Small",
         }
     if cuda_ok and vram_gb >= 6.0 and has_sf:
         return {
@@ -173,7 +173,7 @@ class PipelineConfig:
     # Stage 2C: Multi-Parameter Human Expression Extraction (Hybrid "AI Base + Human Envelope")
     enable_human_expression: bool = True   # Extract tension, breathiness, voicing, loudness from lead_dry.wav
     expression_preset: str = "rock_punch"  # v3.1.0: "rock_punch" | "natural" | "airy_ballad"
-    expression_strength: float = 0.75      # 0.0..1.0 intensity scaling for SynthV & DiffSinger curves
+    expression_strength: float = 0.0      # 0.0..1.0 intensity scaling for SynthV & DiffSinger curves
     enable_tension_curve: bool = True      # Spectral tilt + CPP -> SynthV tension / DiffSinger tenc
     enable_breathiness_curve: bool = True  # WORLD D4C / HNR -> SynthV breathiness / DiffSinger brec
     enable_voicing_curve: bool = True      # Periodic ratio -> SynthV voicing / DiffSinger voic

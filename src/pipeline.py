@@ -130,7 +130,7 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
         _expr_future = _expr_pool.submit(extract_expression_track, stems.lead_dry_wav, pitch_track, cfg)
 
         # Stage 3: GPU Forced Alignment (EN) or Isolated Mora Mapping (JA)
-        align_wav = stems.lead_align_wav if (stems.lead_align_wav and stems.lead_align_wav.exists()) else stems.lead_dry_wav
+        align_wav = stems.lead_dry_wav
         pcenter_shifted = 0
         fcpe_onsets_locked = 0
         lyric_aligner_fallback_reason = None
