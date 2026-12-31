@@ -1,8 +1,8 @@
 # UTAScribe Studio
 
-> **Status: Experimental / Public Preview (`v3.8.1-alpha`)** — UTAScribe is under active development. The default pipeline (`MMS_FA` + `OpenVPI GAME` + `FCPE`) already produces usable vocal projects, while newer features like `HubertFA` singing alignment are tagged `(Experimental)` and actively being tuned. Bug reports, edge-case songs, and pull requests are welcome!
+> **Status: Experimental / Public Preview (`v4.0.0-alpha38`)** — UTAScribe is under active development. The default pipeline (`MMS_FA` + `OpenVPI GAME` + `FCPE`) already produces usable vocal projects, while newer features like `HubertFA` singing alignment are tagged `(Experimental)` and actively being tuned. Bug reports, edge-case songs, and pull requests are welcome!
 
-**UTAScribe** (`v3.8.1-alpha`) is a free, local, 1-click vocal transcription, tuning, and Auto-Mix studio for **OpenUTAU** (`.ustx`), **classic UTAU** (`.ust`), and **Synthesizer V Studio 2** (`.svp`). Drop in any mixed song and its lyrics, and UTAScribe separates the lead vocal, extracts tempo, neural singing MIDI, continuous pitch/expression curves, and aligned syllable notes — ready to open and render immediately.
+**UTAScribe** (`v4.0.0-alpha38`) is a free, local, 1-click vocal transcription, tuning, and Auto-Mix studio for **OpenUTAU** (`.ustx`), **classic UTAU** (`.ust`), and **Synthesizer V Studio 2** (`.svp`). Drop in any mixed song and its lyrics, and UTAScribe separates the lead vocal, extracts tempo, neural singing MIDI, continuous pitch/expression curves, and aligned syllable notes — ready to open and render immediately.
 
 > **Non-Commercial Model Weights Notice:** UTAScribe's source code is open source, and no model weights are bundled in this repository. On first run, the app automatically downloads third-party pretrained models — including **OpenVPI `GAME` v1.0.3** (`CC BY-NC-SA 4.0`), **Meta `MMS_FA`** (`CC BY-NC 4.0`), and optional **SingAlign / HubertFA** (`CC BY-NC-SA 4.0`) — which are licensed for **non-commercial use only**. See [THIRD\_PARTY\_NOTICES.md](https://www.google.com/search?q=THIRD_PARTY_NOTICES.md) for full licenses and attributions.
 
@@ -94,3 +94,4 @@ UTAScribe runs 100% locally with **no API keys or paid cloud services**. By defa
 
 - **UTAScribe source code:** Licensed under the **MIT License** (see [LICENSE](https://www.google.com/search?q=LICENSE)).
 - **Third-party libraries & pretrained model weights:** Governed by their respective upstream licenses, including **CC BY-NC-SA 4.0** (OpenVPI `GAME`, SingAlign `HubertFA`), **CC BY-NC 4.0** (Meta `MMS_FA`), and **GPL-3.0** (`spotify/pedalboard` installed separately via PyPI). Please review [THIRD\_PARTY\_NOTICES.md](https://www.google.com/search?q=THIRD_PARTY_NOTICES.md) before redistributing or using outputs in commercial workflows.
+
