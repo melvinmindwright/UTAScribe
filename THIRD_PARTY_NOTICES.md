@@ -80,6 +80,16 @@ If you fork, redistribute, or use UTAScribe, please respect the license terms of
 
 * **Notice:** These community-released weights are fetched directly via `audio-separator` and are not redistributed in this repository. Individual checkpoint terms vary and should be verified before any commercial deployment.
 
+### Meta `stem-fission` *(Optional External CLI)*
+
+* **Authors / Credit:** Meta FAIR (`facebookresearch/stem-fission`)
+
+* **Upstream Repository:** https://github.com/facebookresearch/stem-fission
+
+* **License:** **MIT License** (code and wrapper; requires a separate `torch>=2.11` / `torchcodec` environment if installed manually)
+
+* **Notice:** Not bundled in this repository and not installed by `requirements_v3.txt` or the `.msi` installer. When detected on `PATH` or in the active venv, UTAScribe can optionally invoke `stem-fission` for Stage 1 de-reverb/separation.
+
 ### OpenUtau-Chiaki & CHiAKi (千亞紀) DiffSinger Voicebank *(Optional Preview Installer)*
 
 * **Authors / Credit:** Voice by Suzukaze Chiaki; character design by Suzukaze Chiaki & ArmeCyan; illustration by shONe; `OpenUtau` by stakira & contributors.
@@ -107,6 +117,9 @@ If you fork, redistribute, or use UTAScribe, please respect the license terms of
 | `torchfcpe` | https://github.com/CNChTu/FCPE | MIT | 
 | `pyworld` (WORLD Vocoder wrapper) | https://github.com/JeremyCCHsu/Python-Wrapper-for-World-Vocoder | MIT (WORLD C++ core: Modified BSD) | 
 | `pedalboard` | https://github.com/spotify/pedalboard | **GNU GPL v3.0** (includes JUCE / VST3 SDK under GPLv3) | 
+| `pykakasi` | https://codeberg.org/miurahr/pykakasi | **GNU GPL v3.0** | 
+| `spaCy` | https://github.com/explosion/spaCy | MIT | 
+| `stem-fission` *(optional external CLI)* | https://github.com/facebookresearch/stem-fission | MIT | 
 | `faster-whisper` | https://github.com/SYSTRAN/faster-whisper | MIT | 
 | `onnxruntime` / `onnxruntime-gpu` | https://github.com/microsoft/onnxruntime | MIT | 
 | `torch` / `torchaudio` / `torchvision` | https://github.com/pytorch/pytorch | BSD-3-Clause | 
@@ -114,7 +127,7 @@ If you fork, redistribute, or use UTAScribe, please respect the license terms of
 | `transformers` | https://github.com/huggingface/transformers | Apache-2.0 | 
 | `numpy`, `scipy`, `soundfile`, `pyloudnorm`, `ruamel.yaml`, `g2p-en` | PyPI | BSD / MIT / Apache-2.0 | 
 
-> **GPL-3.0 Compatibility Note:** Because Stage 5 Auto-Mix imports `spotify/pedalboard` (GPL-3.0), distributing UTAScribe as a combined application with `pedalboard` requires GPL-3.0 compatibility. If you prefer a permissive MIT license for UTAScribe itself, keep `pedalboard` as an optional user-installed extra or swap Stage 5 DSP to a permissive library.
+> **GPL-3.0 Compatibility Note:** Because Stage 5 Auto-Mix imports `spotify/pedalboard` (GPL-3.0) and Japanese mora tokenization uses `pykakasi` (GPL-3.0), distributing UTAScribe as a combined application with those packages requires GPL-3.0 compatibility. If you prefer a permissive MIT distribution, keep GPL-3.0 libraries as optional user-installed extras or swap them to permissive alternatives.
 
 ## 3. External Services & Optional Integrations (Not Bundled)
 

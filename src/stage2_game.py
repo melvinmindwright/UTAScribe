@@ -256,6 +256,13 @@ def _preload_cuda_dlls_for_ort() -> None:
     try:
         import torch
 
+        site_pkgs = Path(torch.__file__).resolve().parent.parent
+        nv_root = site_pkgs / "nvidia"
+        if nv_root.is_dir():
+            for bin_dir in sorted(nv_root.glob("*/bin")):
+                if bin_dir.is_dir():
+                    os.add_dll_directory(str(bin_dir))
+                    os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
         torch_lib = Path(torch.__file__).resolve().parent / "lib"
         if torch_lib.is_dir():
             os.add_dll_directory(str(torch_lib))
@@ -297,8 +304,8 @@ def _load_game_sessions(model_dir: Path, prefer_cuda: bool = True) -> Tuple[dict
     # v3.8.0: dur2bd and bd2dur are tiny (<1 ms) index/cumsum helper graphs that can
     # legitimately produce 0-width ReduceSum axes ({1, T, 0}); onnxruntime-gpu's CUDA
     # kernel rejects 0-width ReduceSum while CPUExecutionProvider handles it cleanly.
-    # Keep the three heavy neural networks (encoder, segmenter, estimator) on GPU!
-    cpu_helper_graphs = {"dur2bd", "bd2dur"}
+    # Keep encoder and segmenter on GPU; run dur2bd, bd2dur, and estimator on CPUExecutionProvider.
+    cpu_helper_graphs = {"dur2bd", "bd2dur", "estimator"}
     sessions: Dict[str, object] = {}
     for name in ("encoder", "dur2bd", "segmenter", "bd2dur", "estimator"):
         onnx_path = str(model_dir / f"{name}.onnx")
@@ -315,7 +322,7 @@ def _load_game_sessions(model_dir: Path, prefer_cuda: bool = True) -> Tuple[dict
         active_ep = sessions["segmenter"].get_providers()[0]
     except Exception:
         pass
-    print(f"          [GAME ONNX] Active provider: {active_ep} (dur2bd/bd2dur on CPU; available: {avail})")
+    print(f"          [GAME ONNX] Active provider: {active_ep} (dur2bd/bd2dur/estimator on CPU; available: {avail})")
     _GAME_SESSION_CACHE[cache_key] = (cfg_data, sessions)
     return cfg_data, sessions
 
@@ -595,7 +602,31 @@ def extract_notes_with_game(
             )
             all_notes.extend(chunk_notes)
         except Exception as chunk_exc:
-            print(f"          [GAME] Skipped empty/problematic chunk at {chunk_start_sec:.1f}s ({chunk_exc})")
+            err_msg = str(chunk_exc)
+            if prefer_cuda and any(k in err_msg.upper() for k in ("CUDNN", "CUDA", "ORT", "ONNXRUNTIME", "CONV")):
+                print(f"          [GAME ONNX] GPU kernel error ({err_msg.splitlines()[0][:120]}) -> falling back cleanly to CPUExecutionProvider...")
+                prefer_cuda = False
+                cfg_data, sessions = _load_game_sessions(model_dir, prefer_cuda=False)
+                try:
+                    chunk_notes = _infer_chunk_notes(
+                        chunk_audio=chunk_audio,
+                        chunk_start_sec=chunk_start_sec,
+                        sr=target_sr,
+                        cfg_data=cfg_data,
+                        sessions=sessions,
+                        language=language,
+                        cfg=cfg,
+                        nsteps=int(getattr(cfg, "game_nsteps", 8)),
+                        seg_threshold=float(getattr(cfg, "game_seg_threshold", 0.2)),
+                        seg_radius=int(getattr(cfg, "game_seg_radius", 2)),
+                        est_threshold=float(getattr(cfg, "game_est_threshold", 0.2)),
+                    )
+                    all_notes.extend(chunk_notes)
+                    continue
+                except Exception as retry_exc:
+                    print(f"          [GAME] CPU retry also skipped chunk at {chunk_start_sec:.1f}s ({retry_exc})")
+            else:
+                print(f"          [GAME] Skipped empty/problematic chunk at {chunk_start_sec:.1f}s ({chunk_exc})")
 
     # Sort and deduplicate any tiny overlap at chunk boundaries
     all_notes.sort(key=lambda n: (n.start_sec, n.end_sec))
@@ -622,3 +653,129 @@ def extract_notes_with_game(
     _save_cached_game_notes(cpath, dry_vocal_wav, deduped)
     print(f"          [GAME ONNX] Finished {len(chunks)} chunk(s) -> {len(deduped)} notes in {time.perf_counter() - t_start:.1f}s.")
     return deduped
+
+
+def recover_game_phrase_end_holds(
+    game_notes: List[RawNote],
+    pitch_track,
+    cfg: PipelineConfig,
+) -> Tuple[List[RawNote], int]:
+    """Recover loud continuously voiced FCPE phrase-end holds dropped early by GAME.
+
+    Scoped strictly to open phrase endings before >=1.50s rests (or track end) where FCPE
+    remains high-confidence (>=0.85) and active relative to the note's own loudness floor.
+    Stops immediately on any >80ms break or >=9st octave-harmonic reverb jump.
+    """
+    if not game_notes or pitch_track is None:
+        return list(game_notes), 0
+    ts = np.asarray(pitch_track.timestamps, dtype=np.float64)
+    hz = np.asarray(pitch_track.pitch_hz, dtype=np.float64)
+    cf = np.asarray(pitch_track.confidence, dtype=np.float64)
+    db = np.asarray(pitch_track.loudness_db, dtype=np.float64)
+    if ts.size < 10:
+        return list(game_notes), 0
+    audio_end = float(ts[-1])
+    sorted_ns = sorted(game_notes, key=lambda n: n.start_sec)
+    added_notes: List[RawNote] = []
+    added_tails = 0
+
+    for idx_n, note in enumerate(sorted_ns):
+        next_start = sorted_ns[idx_n + 1].start_sec if (idx_n + 1) < len(sorted_ns) else audio_end
+        if (next_start - note.end_sec) < 1.50:
+            continue
+        n_mask = (ts >= note.start_sec) & (ts <= note.end_sec) & (cf >= 0.50)
+        if not np.any(n_mask):
+            continue
+        note_db = float(np.median(db[n_mask]))
+        db_floor = max(note_db - 12.0, -34.0)
+
+        t_lo = note.end_sec
+        t_hi = min(note.end_sec + 2.80, next_start - 0.25)
+        if t_hi - t_lo < 0.25:
+            continue
+        f_idx = np.where((ts >= t_lo) & (ts <= t_hi))[0]
+        if f_idx.size < 10:
+            continue
+
+        valid_ts: List[float] = []
+        valid_midis: List[float] = []
+        break_start: Optional[float] = None
+        last_good_t = t_lo
+        for fi in f_idx:
+            t_v = float(ts[fi])
+            h_v = float(hz[fi])
+            c_v = float(cf[fi])
+            d_v = float(db[fi])
+            if (h_v > 0.0) and (c_v >= 0.85) and (d_v >= db_floor):
+                m_v = 69.0 + 12.0 * np.log2(h_v / 440.0)
+                if abs(m_v - float(note.midi_note)) >= 9.0:
+                    break
+                valid_ts.append(t_v)
+                valid_midis.append(m_v)
+                last_good_t = t_v
+                break_start = None
+            else:
+                if break_start is None:
+                    break_start = t_v
+                if (t_v - break_start) > 0.08:
+                    break
+
+        if not valid_ts or (last_good_t - t_lo) < 0.25:
+            continue
+
+        v_ts = np.asarray(valid_ts, dtype=np.float64)
+        v_m = np.round(np.asarray(valid_midis, dtype=np.float64)).astype(int)
+        if v_m.size >= 11:
+            pad_m = np.pad(v_m, 5, mode="edge")
+            v_m = np.array([int(np.median(pad_m[k : k + 11])) for k in range(v_m.size)], dtype=int)
+
+        segs: List[List[float]] = []
+        cur_s = t_lo
+        cur_p = int(v_m[0])
+        for k in range(1, v_m.size):
+            if int(v_m[k]) != cur_p:
+                t_chg = float(v_ts[k])
+                if t_chg - cur_s >= 0.14:
+                    segs.append([cur_s, t_chg, cur_p])
+                    cur_s = t_chg
+                    cur_p = int(v_m[k])
+                else:
+                    cur_p = int(v_m[k])
+        if last_good_t - cur_s >= 0.12:
+            segs.append([cur_s, last_good_t, cur_p])
+        elif segs:
+            segs[-1][1] = last_good_t
+
+        merged_s: List[List[float]] = []
+        for sg in segs:
+            if merged_s and int(merged_s[-1][2]) == int(sg[2]):
+                merged_s[-1][1] = sg[1]
+            else:
+                merged_s.append(sg)
+        while len(merged_s) > 3:
+            si_min = min(range(len(merged_s)), key=lambda k: merged_s[k][1] - merged_s[k][0])
+            if si_min > 0:
+                merged_s[si_min - 1][1] = merged_s[si_min][1]
+                merged_s.pop(si_min)
+            else:
+                merged_s[1][0] = merged_s[0][0]
+                merged_s.pop(0)
+
+        for s0, s1, pm in merged_s:
+            if s1 - s0 >= 0.10:
+                pm_i = int(pm)
+                hz_m = float(440.0 * (2.0 ** ((pm_i - 69.0) / 12.0)))
+                added_notes.append(
+                    RawNote(
+                        start_sec=round(float(s0), 5),
+                        end_sec=round(float(s1), 5),
+                        midi_note=pm_i,
+                        pitch_hz=round(hz_m, 3),
+                    )
+                )
+        if merged_s:
+            added_tails += 1
+
+    if not added_notes:
+        return list(sorted_ns), 0
+    return sorted(sorted_ns + added_notes, key=lambda n: (n.start_sec, n.end_sec)), added_tails

@@ -8,7 +8,8 @@ import urllib.request
 from typing import Dict, List, Optional, Tuple
 
 _DOWNLOADER_PREFIX_RE = re.compile(
-    r"^(?:ytsave\.to[_\s-]*youtube[_\s-]*media|y2mate\.com|yt5s\.com|yt1s\.com|savefrom\.net|loader\.to|snapinsta)[_\s-]*"
+    r"^(?:ytsave\.to[_\s-]*youtube[_\s-]*media|y2mate\.com|yt5s\.com|yt1s\.com|"
+    r"savefrom\.net|loader\.to|snapinsta|cobalt\.tools|ssyoutube\.com)[_\s-]*"
     r"(?:[A-Za-z0-9_-]{11}[_\s-]+)?",
     re.IGNORECASE,
 )
@@ -16,28 +17,59 @@ _DOWNLOADER_PREFIX_RE = re.compile(
 # Standalone 11-char YouTube ID prefix/suffix token when surrounded by underscores or spaces (e.g. _Kqk2nHsdDdo_)
 _YT_ID_TOKEN_RE = re.compile(r"(?:^|[_\s])([A-Za-z0-9_-]{11})(?=[_\s])")
 
+# Trailing 8-hex hash appended by safe_project_slug (underscore-prefixed, or space/hyphen-separated mixed hex+digit)
+_TRAILING_HASH_RE = re.compile(
+    r"(?:_[0-9a-f]{8}|(?<=[\s_-])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{8})$",
+    re.IGNORECASE,
+)
+
 _BRACKET_JUNK_RE = re.compile(
-    r"[\[(]\s*(?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|visualizer)|"
-    r"lyrics?|audio|hd|hq|4k|mv|pv|remaster(?:ed)?(?:\s*\d{4})?|\d{4}\s*remaster(?:ed)?|"
+    r"[\[(]\s*(?:official\s*(?:music\s*|lyric(?:s)?\s*|hd\s*|4k\s*|hq\s*)?(?:video|audio|lyric\s*video|visualizer|visualiser|mv|pv)|"
+    r"official\s+lyrics?|music\s+video|lyrics?\s+video|audio\s+only|full\s+audio|"
+    r"lyrics?|audio|(?:2160|1440|1080|720|480|360)p(?:60|30)?|uhd|fhd|hd|hq|4k|8k|mv|pv|"
+    r"\d{2,3}\s*k(?:bps)?|flac|\d{4}[\s_-]*remaster(?:ed)?|remaster(?:ed)?(?:[\s_-]*\d{4})?|"
     r"explicit|clean|radio\s*edit|album\s*version|bonus\s*track|live|mono|stereo|"
     r"feat\.?[^\])]*|ft\.?[^\])]*)\s*[\])]",
     re.IGNORECASE,
 )
 
+# Bare underscore-delimited numeric bitrates (_320, _256, _192, _128), stripped before '_' -> ' '
+_TRAILING_UNDERSCORE_BITRATE_RE = re.compile(
+    r"(?:_(?:\d{2,3}_)?(?:320|256|192|128))+$",
+    re.IGNORECASE,
+)
+
 _TRAILING_RIP_JUNK_RE = re.compile(
-    r"(?:[_\s-]+(?:\d{3}[_\s-]+)?(?:vbr|cbr|\d{2,3}\s*kbps|320|256|192|128|flac|mp3|wav|m4a|ogg|aac|opus))+$",
+    r"(?:[\s_-]+(?:\d{2,3}[\s_-]+)?(?:"
+    r"(?:2160|1440|1080|720|480|360|240)p(?:60|30)?"
+    r"|4k|8k|uhd|fhd|hd|hq"
+    r"|vbr|cbr|\d{2,3}\s*k(?:bps)?|flac|mp3|wav|m4a|ogg|aac|opus|web[\s_-]?dl|webrip"
+    r"))+$",
     re.IGNORECASE,
 )
 
 _TRAILING_NOISE_WORDS_RE = re.compile(
-    r"(?:official\s+(?:music\s+)?(?:video|audio|lyric\s+video)|lyric\s+video|remastered(?:\s+\d{4})?).*$",
+    r"(?:[\s_\-–—|]+)(?:"
+    r"official\s+(?:music\s+|lyric(?:s)?\s+|hd\s+|4k\s+|hq\s+)?(?:video|audio|visualizer|visualiser|mv|pv)"
+    r"|official\s+lyrics?"
+    r"|(?:music|lyric(?:s)?)\s+video"
+    r"|audio\s+only|full\s+audio"
+    r"|\d{4}[\s_-]+remaster(?:ed)?"
+    r"|remaster(?:ed)?(?:[\s_-]+\d{4})?"
+    r")(?:\b.*)?$",
     re.IGNORECASE,
 )
 
+# Applied BEFORE '_' -> ' ' so '03_Everlong' strips cleanly while '21 Guns', '1979', and 'Track 8' survive
 _LEADING_TRACK_RE = re.compile(
     r"^(?:(?:cd|disc|disk|side)\s*\d+\s*[-._\s]\s*)?"
-    r"(?:track\s*#?\s*\d{1,3}|#?\d{1,2}\s*[-.]\s*\d{1,3}|#?\d{1,3})"
-    r"(?:\s*[-._)]\s*|\s+)",
+    r"(?:"
+    r"track\s*#?\s*\d{1,3}\s*[-._):]\s*"
+    r"|#\d{1,3}(?:\s*[-._)]\s*|\s+)"
+    r"|\d{1,2}\s*[-.]\s*\d{1,3}(?:\s*[-._)]\s*|\s+)"
+    r"|\d{1,3}\s*[-._)]\s*"
+    r"|0\d{1,2}\s+"
+    r")",
     re.IGNORECASE,
 )
 
@@ -56,27 +88,37 @@ def _fmt_dur(sec_val) -> str:
 
 
 def strip_track_and_rip_junk(text: str) -> str:
-    """Strip downloader prefixes, YouTube IDs, track/disc numbers, and VBR/remaster noise from a segment."""
+    """Strip downloader prefixes, YouTube IDs, 8-hex hashes, track/disc numbers, and rip/quality suffixes."""
     if not text:
         return ""
     s = text.strip()
     s = _DOWNLOADER_PREFIX_RE.sub("", s)
-    s = _BRACKET_JUNK_RE.sub(" ", s)
+    s = re.sub(r"^.*?youtube[_\s-]*media[_\s-]+[A-Za-z0-9_-]{11}[_\s-]+", "", s, flags=re.IGNORECASE)
+    s = _TRAILING_HASH_RE.sub("", s)
+    s = _TRAILING_UNDERSCORE_BITRATE_RE.sub("", s)
     s = _TRAILING_RIP_JUNK_RE.sub("", s)
+    s = _BRACKET_JUNK_RE.sub(" ", s)
     # Strip any remaining generic trailing [1080p] / (Audio) brackets
     s = re.sub(r"[\[(][^\])]*[\])]", " ", s)
-    s = s.replace("_", " ")
     s = _LEADING_TRACK_RE.sub("", s.strip())
-    s = _TRAILING_RIP_JUNK_RE.sub("", s.strip())
-    s = _TRAILING_NOISE_WORDS_RE.sub("", s.strip())
-    s = re.sub(r"\s+", " ", s).strip(" -._")
-    return s
+    s = s.replace("_", " ")
+    s = re.sub(r"\s+", " ", s).strip(" -._|")
+    for _ in range(3):
+        prev = s
+        s = _TRAILING_NOISE_WORDS_RE.sub("", s).strip(" -._|")
+        s = _TRAILING_RIP_JUNK_RE.sub("", s).strip(" -._|")
+        s = _TRAILING_HASH_RE.sub("", s).strip(" -._|")
+        s = _LEADING_TRACK_RE.sub("", s).strip(" -._|")
+        if s == prev:
+            break
+    return re.sub(r"\s+", " ", s).strip(" -._|")
 
 
 def parse_clean_artist_title(raw: str) -> Tuple[str, str, str]:
     """
     Parse a raw filename stem or search string into (artist, title, clean_query).
-    Drops track numbers, album middle segments, YouTube downloader prefixes, and _009_vbr suffixes.
+    Drops track numbers, album middle segments, YouTube downloader prefixes, 8-hex hashes,
+    and unbracketed/bracketed rip & quality suffixes while preserving real title numbers.
     """
     if not raw or not raw.strip():
         return "", "", ""
@@ -85,14 +127,15 @@ def parse_clean_artist_title(raw: str) -> Tuple[str, str, str]:
     # Remove file extension if user pasted a filename
     s = re.sub(r"\.(?:mp3|flac|wav|m4a|ogg|aac|opus|wma|mp4|mkv|webm)$", "", s, flags=re.IGNORECASE)
 
-    # Strip known downloader prefix + 11-char YT ID right away
+    # Strip known downloader prefix + 11-char YT ID, trailing 8-hex hash, and rip suffixes BEFORE '_' -> ' '
     s = _DOWNLOADER_PREFIX_RE.sub("", s)
     # Also catch generic `..._YouTube_Media_<11char>_` if domain changed
     s = re.sub(r"^.*?youtube[_\s-]*media[_\s-]+[A-Za-z0-9_-]{11}[_\s-]+", "", s, flags=re.IGNORECASE)
+    s = _TRAILING_HASH_RE.sub("", s)
+    s = _TRAILING_UNDERSCORE_BITRATE_RE.sub("", s)
     s = _TRAILING_RIP_JUNK_RE.sub("", s)
     s = _BRACKET_JUNK_RE.sub(" ", s)
     s = re.sub(r"[\[(][^\])]*[\])]", " ", s)
-    s = s.replace("_", " ")
     s = re.sub(r"\s+", " ", s).strip()
 
     # Split on spaced hyphens ` - ` or em/en dashes first (standard Artist - Album - Track - Title)
@@ -117,14 +160,15 @@ def parse_clean_artist_title(raw: str) -> Tuple[str, str, str]:
         return artist, title, f"{artist} - {title}"
 
     single = parts[0] if parts else strip_track_and_rip_junk(s)
-    # Handle hyphen-slugged downloader stems like 'Foo-Fighters-Everlong' or 'Citizen-The-Summer'
-    if "-" in single and " - " not in single:
-        slug_tokens = [t for t in single.split("-") if t and not _PURE_TRACK_SEG_RE.fullmatch(t)]
-        # Drop leading numeric track token in '03-Everlong'
-        while len(slug_tokens) > 1 and slug_tokens[0].isdigit():
-            slug_tokens.pop(0)
-        single = " ".join(slug_tokens)
-        single = strip_track_and_rip_junk(single)
+    # Handle hyphen-slugged downloader stems like 'Superheaven-Sounds-of-Goodbyes-Official-Audio'
+    # while keeping 2-token Word-Digits band names like 'Blink-182' or 'Sum-41' intact.
+    if "-" in single and " " not in single:
+        slug_tokens = [t for t in single.split("-") if t]
+        if not (len(slug_tokens) == 2 and slug_tokens[1].isdigit()):
+            while len(slug_tokens) > 1 and _PURE_TRACK_SEG_RE.fullmatch(slug_tokens[0]):
+                slug_tokens.pop(0)
+            single = " ".join(slug_tokens)
+            single = strip_track_and_rip_junk(single)
 
     return "", single, single
 

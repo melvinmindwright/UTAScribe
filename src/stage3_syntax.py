@@ -122,7 +122,17 @@ def compute_syntactic_bond_scores(
                     else:
                         b_left = 0.55
                 elif line_indices[i] == line_indices[i - 1]:
-                    b_left = 0.15
+                    # Recognize indirect shared-head NP/PP modifiers (e.g. "a heavy heart", "of a home")
+                    if prev_tk.head.i == tk.head.i and prev_tk.dep_ in _STRONG_RIGHT_DEPS:
+                        b_left = 0.75
+                    elif (
+                        tk.head.head.i == prev_tk.i
+                        and prev_tk.dep_ in ("prep", "mark", "cc")
+                        and tk.dep_ in _STRONG_RIGHT_DEPS
+                    ):
+                        b_left = 0.75
+                    else:
+                        b_left = 0.15
 
             if i + 1 < n:
                 next_tk = doc[i + 1]
@@ -183,10 +193,31 @@ def fix_syntactic_phrase_boundaries(
         gap_prev = cur_aw.start_sec - prev_note_end
         gap_next = next_aw.start_sec - cur_aw.end_sec
 
-        # Case A: Word glued to previous phrase (or stranded on its held-vowel tail) before a breath rest
+        # Verify a genuine acoustic rest (>= 0.25s) in raw_notes between cur_aw.end_sec and next_aw.start_sec
+        # so continuous sustained syllables (e.g. 'hea-vy' -> 'heart', 'pro-mi-sing' -> 'story') are never shifted.
+        if sorted_notes and gap_next > 0.0:
+            t0_g, t1_g = cur_aw.end_sec, next_aw.start_sec
+            span_ns = [n for n in sorted_notes if n.end_sec >= t0_g - 0.04 and n.start_sec <= t1_g + 0.04]
+            if not span_ns:
+                acoustic_gap_next = gap_next
+            else:
+                max_g = max(0.0, span_ns[0].start_sec - t0_g)
+                for k_g in range(len(span_ns) - 1):
+                    max_g = max(max_g, span_ns[k_g + 1].start_sec - span_ns[k_g].end_sec)
+                max_g = max(max_g, t1_g - span_ns[-1].end_sec)
+                acoustic_gap_next = max_g
+        else:
+            acoustic_gap_next = gap_next
+
+        # Case A: Word glued to previous phrase (or stranded on its held-vowel tail) before a real breath rest
         is_new_line = (line_indices[i] != line_indices[i - 1]) and (line_indices[i] == line_indices[i + 1])
-        glued_to_prev = (gap_prev <= 0.18 and gap_next >= 0.35)
-        stranded_on_held_tail = (is_new_line and gap_next >= 0.80 and gap_prev <= 0.45 * gap_next)
+        glued_to_prev = (gap_prev <= 0.18 and gap_next >= 0.35 and acoustic_gap_next >= 0.25)
+        stranded_on_held_tail = (
+            is_new_line
+            and gap_next >= 0.80
+            and acoustic_gap_next >= 0.25
+            and gap_prev <= 0.45 * gap_next
+        )
         if glued_to_prev or stranded_on_held_tail:
             b_left, b_right = bonds[i]
             strong_right_syntax = (line_indices[i] == line_indices[i + 1] and b_right >= 0.65 and (b_right - b_left) >= 0.45)
@@ -218,9 +249,8 @@ def fix_syntactic_phrase_boundaries(
                             break
 
                 if target_start is None or target_end is None:
-                    est_dur = min(0.42, max(0.20, 0.26 * max(1, cur_aw.word.syllables)), max(0.14, gap_next - 0.12))
-                    target_end = next_aw.start_sec
-                    target_start = max(prev_end_new + 0.12, target_end - est_dur)
+                    # Never fabricate a word timestamp in empty silence when no unclaimed note exists across the rest.
+                    continue
 
                 if target_end - target_start >= 0.10:
                     out[i] = AlignedWord(

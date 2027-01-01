@@ -1,12 +1,17 @@
 from pathlib import Path
-import shutil, struct, subprocess, uuid, zlib, os
+import shutil, struct, subprocess, sys, uuid, zlib, os
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.config import UTASCRIBE_MSI_VERSION, UTASCRIBE_VERSION
+
 BUILD = ROOT / "build_msi_tmp"
 STAGE = BUILD / "stage"
 DIST = ROOT / "dist"
-VERSION_MSI = "4.0.38.0"
-MSI_NAME = "UTAScribe-v4.0.0-alpha38-x64.msi"
+VERSION_MSI = UTASCRIBE_MSI_VERSION
+MSI_NAME = f"UTAScribe-v{UTASCRIBE_VERSION}-x64.msi"
 UPGRADE_CODE = "7E4B9A2C-3D51-4F8E-9B12-6C8A4D2E1F90"
 
 def make_icon(ico_path: Path):
@@ -38,8 +43,10 @@ for folder in ("src", "tools"):
     )
 
 for f in ("README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "requirements_v3.txt"):
-    if (ROOT / f).exists():
-        shutil.copy2(ROOT / f, STAGE / f)
+    src_file = ROOT / f
+    if not src_file.exists():
+        raise FileNotFoundError(f"Required release asset missing before MSI build: {src_file}")
+    shutil.copy2(src_file, STAGE / f)
 
 (STAGE / "first_run_setup.ps1").write_text(r"""$ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
@@ -66,7 +73,7 @@ function Invoke-ResilientDownload {
 }
 
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  UTAScribe v4.0.0 - First-Run Environment Setup" -ForegroundColor Cyan
+Write-Host "  UTAScribe v__UTASCRIBE_VERSION__ - First-Run Environment Setup" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 
 if (-not (Test-Path "$env:SystemRoot\System32\msvcp140.dll") -or -not (Test-Path "$env:SystemRoot\System32\vcomp140.dll")) {
@@ -126,10 +133,13 @@ Write-Host "[4/4] Installing UTAScribe dependencies & PyTorch 2.5.1 (CUDA 12.1 /
 if ($LASTEXITCODE -ne 0) { throw "Failed installing requirements_v3.txt." }
 & $uv pip install --python "$PSScriptRoot\venv3\Scripts\python.exe" --reinstall --no-deps torch==2.5.1+cu121 torchvision==0.20.1+cu121 torchaudio==2.5.1+cu121 --index-url https://download.pytorch.org/whl/cu121
 if ($LASTEXITCODE -ne 0) { throw "Failed installing PyTorch." }
-& $uv pip uninstall --python "$PSScriptRoot\venv3\Scripts\python.exe" onnxruntime onnxruntime-gpu 2>$null
-& $uv pip install --python "$PSScriptRoot\venv3\Scripts\python.exe" "onnxruntime-gpu[cuda,cudnn]>=1.24.4,<1.27" pykakasi
+$prevEAP = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+& $uv pip uninstall --python "$PSScriptRoot\venv3\Scripts\python.exe" onnxruntime onnxruntime-gpu nvidia-cudnn-cu12
+& $uv pip install --python "$PSScriptRoot\venv3\Scripts\python.exe" "onnxruntime-gpu>=1.20.1,<1.22" "pykakasi>=2.3.0"
+if ($LASTEXITCODE -ne 0) { throw "Failed locking CUDA 12 onnxruntime-gpu." }
+$ErrorActionPreference = $prevEAP
 Write-Host "First-run setup complete!" -ForegroundColor Green
-""", encoding="utf-8")
+""".replace("__UTASCRIBE_VERSION__", UTASCRIBE_VERSION), encoding="utf-8")
 
 (STAGE / "launch_helper.py").write_text("""from pathlib import Path
 import runpy, socket, threading, time, webbrowser
@@ -211,7 +221,7 @@ g_desk  = str(uuid.uuid5(uuid.NAMESPACE_URL, "utascribe-static:CmpDesktopShortcu
 
 wxs = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="UTAScribe Studio v4.0.0-alpha38" Manufacturer="Melvin Mindwright" Version="{VERSION_MSI}"
+  <Package Name="UTAScribe Studio v{UTASCRIBE_VERSION}" Manufacturer="Melvin Mindwright" Version="{VERSION_MSI}"
            UpgradeCode="{UPGRADE_CODE}" Scope="perUser" Compressed="yes" InstallerVersion="500">
     <SummaryInformation Description="UTAScribe Vocal-to-SynthV/OpenUTAU Transcription Studio" />
     <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of [ProductName] is already installed." />

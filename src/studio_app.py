@@ -158,8 +158,6 @@ def _read_audio_tags_artist_title(filepath: Path) -> Tuple[str, str]:
             artist = low.get("artist") or low.get("album_artist") or ""
             title = low.get("title") or ""
             if title:
-                title = re.sub(r"^[\s]*\d{1,3}[\s._\-]+", "", title).strip()
-                title = re.sub(r"[\[(][^\])]*[\])]", " ", title)
                 title = re.sub(r"\s+", " ", title).strip()
             if artist:
                 artist = re.sub(r"\s+", " ", artist).strip()
@@ -170,11 +168,8 @@ def _read_audio_tags_artist_title(filepath: Path) -> Tuple[str, str]:
 
 
 def _strip_track_num(part: str) -> str:
-    """Strip leading track numbers like '07 ', '01.', '1-03 ', 'Track 07 - '."""
-    s = part.strip()
-    s = re.sub(r"^(?:track|cd|disc)\s*\d{1,3}[\s._\-]*", "", s, flags=re.IGNORECASE)
-    s = re.sub(r"^(?:\d{1,2}[-.])?\d{1,3}[\s._\-]+", "", s)
-    return s.strip()
+    """Delegate track-number and rip-junk stripping to the shared lrclib_fetch sanitizer."""
+    return strip_track_and_rip_junk(part)
 
 
 def clean_song_title_for_search(filepath: Optional[str]) -> str:
@@ -183,15 +178,20 @@ def clean_song_title_for_search(filepath: Optional[str]) -> str:
         return ""
     p = Path(filepath)
 
-    # 1. Prefer embedded Artist + Title tags when present, still stripping track numbers / remaster tags
+    # 1. Prefer embedded Artist + Title tags when present, still stripping track numbers / remaster / YT tags
     tag_artist, tag_title = _read_audio_tags_artist_title(p)
     clean_artist = strip_track_and_rip_junk(tag_artist) if tag_artist else ""
-    clean_title = strip_track_and_rip_junk(tag_title) if tag_title else ""
-    # Guard against tags where Title itself holds the full raw downloader stem
-    if clean_title and ("youtube" in clean_title.lower() or "ytsave" in clean_title.lower()):
-        _, _, parsed_from_tag = parse_clean_artist_title(clean_title)
-        if parsed_from_tag:
-            return f"{clean_artist} - {parsed_from_tag}" if (clean_artist and clean_artist.lower() not in parsed_from_tag.lower()) else parsed_from_tag
+    if tag_title:
+        low_tag = tag_title.lower()
+        if (not clean_artist) or (" - " in tag_title) or ("youtube" in low_tag) or ("ytsave" in low_tag):
+            _, _, parsed_from_tag = parse_clean_artist_title(tag_title)
+            if parsed_from_tag:
+                if clean_artist and clean_artist.lower() not in parsed_from_tag.lower():
+                    return f"{clean_artist} - {parsed_from_tag}"
+                return parsed_from_tag
+        clean_title = strip_track_and_rip_junk(tag_title)
+    else:
+        clean_title = ""
     if clean_artist and clean_title:
         return f"{clean_artist} - {clean_title}"
     if clean_title:
@@ -413,6 +413,7 @@ def _ui_run_studio(
     expr_strength: float,
     expr_preset_label: str,
     vocal_language_label: str = "English (en)",
+    phrase_sandbox_align: bool = True,
 ):
     out_dir = Path((output_dir_str or "").strip().strip('"') or "output").resolve()
     recent = _list_recent_ustx(out_dir)
@@ -439,7 +440,8 @@ def _ui_run_studio(
         return _empty_err(f"Paste {_lang_name} lyrics first (or click Search LRCLIB).")
 
     song_path = Path(song_file)
-    work_dir = out_dir / song_path.stem
+    from .config import safe_project_slug
+    work_dir = out_dir / safe_project_slug(song_path.stem)
     work_dir.mkdir(parents=True, exist_ok=True)
     lyrics_path = work_dir / "input_lyrics.txt"
     lyrics_path.write_text(lyrics_text.strip(), encoding="utf-8")
@@ -461,6 +463,7 @@ def _ui_run_studio(
         f0_backend=F0_BACKEND_PRESETS.get(f0_backend_label, "auto"),
         note_extractor=NOTE_EXTRACTOR_PRESETS.get(note_extractor_label, "game_large"),
         lyric_aligner=LYRIC_ALIGNER_PRESETS.get(lyric_aligner_label, "mms_fa"),
+        phrase_sandbox_align=bool(phrase_sandbox_align),
         use_deecho_model=bool(use_deecho),
         enable_pcenter_snap=bool(enable_pcenter),
         enable_human_expression=float(expr_strength) > 0.0,
@@ -1423,7 +1426,11 @@ def build_ui() -> gr.Blocks:
     cli_safe = html.escape(cli_short)
 
     studio_theme = _build_studio_theme()
-    blocks_kwargs = {"title": f"UTAScribe Studio v{UTASCRIBE_VERSION}", "css": STUDIO_CSS}
+    blocks_kwargs = {
+        "title": f"UTAScribe Studio v{UTASCRIBE_VERSION}",
+        "css": STUDIO_CSS,
+        "js": "() => { document.documentElement.classList.add('dark'); document.body.classList.add('dark'); }",
+    }
     if studio_theme is not None:
         blocks_kwargs["theme"] = studio_theme
 
@@ -1624,6 +1631,11 @@ def build_ui() -> gr.Blocks:
                             keep_backing_cb = gr.Checkbox(value=default_keep_backing, label="Keep Backup Vocals in Off-Vocal")
                             karaoke_cb = gr.Checkbox(value=default_karaoke, label="Strip Backup from Lead")
                             keep_adlibs_cb = gr.Checkbox(value=default_keep_adlibs, label='Keep Ad-Libs ("a")')
+                            phrase_sandbox_cb = gr.Checkbox(
+                                value=True,
+                                label="Phrase-Sandboxed Alignment (English Beta)",
+                                info="Walls off breath islands and skips wordless bridges/outros on English tracks (uses MMS_FA sandbox, overriding HubertFA; ignored for Japanese).",
+                            )
                         with gr.Row():
                             fmin_sl = gr.Slider(55, 220, value=default_fmin, step=5, label="Min Vocal Hz")
                             fmax_sl = gr.Slider(600, 1600, value=default_fmax, step=25, label="Max Vocal Hz")
@@ -1878,6 +1890,7 @@ def build_ui() -> gr.Blocks:
                 expr_strength_sl,
                 expr_preset_dd,
                 vocal_lang_dd,
+                phrase_sandbox_cb,
             ],
             outputs=[
                 t1_status,

@@ -33,10 +33,82 @@ def _get_g2p():
 
 
 _LRC_TIME_RE = re.compile(r"^\s*\[(\d{1,3}):(\d{2}(?:\.\d{1,3})?)\]")
+_LRC_ANY_TIME_RE = re.compile(r"\[(\d{1,3}):(\d{2}(?:\.\d{1,3})?)\]")
+_LRC_META_LINE_RE = re.compile(
+    r"^\s*\[(?:ti|ar|al|au|by|offset|re|ve|length|tool|id):[^\]]*\]\s*$",
+    re.IGNORECASE,
+)
+_CREDIT_LINE_RE = re.compile(
+    r"^(?:"
+    r"(?:lyrics|synced|sync|lrc|timed|composed|written|produced|arranged|mixed|mastered|"
+    r"translated|translation|transcribed|subtitles?|captions?|words\s*(?:&|and)\s*music)\s*(?:by\b|[:：])"
+    r"|shared\s+via\b.+\bby\b"
+    r"|(?:source|uploader|uploaded\s+by|copyright|©)\s*[:：]"
+    r"|(?:作詞|作曲|編曲|歌唱?|翻訳|訳詞|制作|提供)\s*[:：／/]"
+    r")",
+    re.IGNORECASE,
+)
+_STANDALONE_CUE_RE = re.compile(
+    r"^(?:instrumental|music|intro|outro|interlude|(?:guitar|piano|synth|drum|bass)?\s*solo|"
+    r"musical\s+break|instrumental\s+break|間奏|前奏|後奏|イントロ|アウトロ)$",
+    re.IGNORECASE,
+)
+_RIP_HEADER_LINE_RE = re.compile(
+    r"(?:"
+    r"(?<![A-Za-z0-9])(?:ytsave\.to|y2mate\.com|yt5s\.com|savefrom\.net|youtube[_\s-]*media)(?![A-Za-z0-9])"
+    r"|\bofficial[\s_-]+(?:music[\s_-]+|lyric(?:s)?[\s_-]+|hd[\s_-]+|4k[\s_-]+|hq[\s_-]+)?(?:video|audio|visualizer|visualiser|mv|pv)\b"
+    r"|\blyric(?:s)?[\s_-]+video\b"
+    r"|\b(?:2160|1440|1080|720|480)p(?:60|30)?\b"
+    r"|\b\d{2,3}\s*kbps\b"
+    r"|\b(?:flac|mp3|webrip|web-dl)\b"
+    r")",
+    re.IGNORECASE,
+)
 _SECTION_TAG_RE = re.compile(r"\[[^\]]*\]|\([^)]*\)")
 _REPEAT_RE = re.compile(r"\b[xX]\d+\b")
 _NON_ALPHA_KEEP_APOSTROPHE_RE = re.compile(r"[^a-zA-Z'\-\s]")
 _VOWEL_CLUSTER_RE = re.compile(r"[aeiouy]+", re.IGNORECASE)
+
+
+def is_non_sung_metadata_line(
+    raw_line: str,
+    line_ts: Optional[float] = None,
+    sung_lines_so_far: int = 0,
+) -> bool:
+    """Return True for LRC metadata tags, credit/footer lines, standalone cues, or upload/rip headers.
+
+    Inspected BEFORE bracket stripping (removing only leading [mm:ss.xx] timestamps) so
+    compound headers like `[00:00.00] Artist - Title (Official Music Video)` are caught
+    without affecting sung sentences containing bare words like "official", "audio", or "video".
+    """
+    if not raw_line:
+        return True
+    s = raw_line.strip()
+    if not s:
+        return True
+    if _LRC_META_LINE_RE.match(s):
+        return True
+
+    no_ts = _LRC_ANY_TIME_RE.sub("", s).strip()
+    if not no_ts:
+        return True
+
+    # Check compound YouTube/rip headers BEFORE stripping (...) / [...]
+    if _RIP_HEADER_LINE_RE.search(no_ts):
+        return True
+
+    # Check credit/attribution lines (with or without outer brackets)
+    no_outer = no_ts.strip("[]()【】<>").strip()
+    if _CREDIT_LINE_RE.match(no_ts) or _CREDIT_LINE_RE.match(no_outer):
+        return True
+
+    # Standalone instrumental / section cue line (e.g. [Instrumental], [01:45.00] Instrumental, 間奏)
+    cue_candidate = re.sub(r"[\[\]()（）【】〈〉《》♪♫★☆~〜•·\-–—_.!?]+", " ", no_ts)
+    cue_candidate = re.sub(r"\s+", " ", cue_candidate).strip()
+    if cue_candidate and _STANDALONE_CUE_RE.fullmatch(cue_candidate):
+        return True
+
+    return False
 
 # Common English words whose sung syllable count is often mis-estimated by simple rules.
 _SYLLABLE_OVERRIDES: dict[str, int] = {
@@ -174,6 +246,13 @@ def parse_english_lyrics(raw_text: str) -> List[LyricWord]:
                 line_ts = int(m_lrc.group(1)) * 60.0 + float(m_lrc.group(2))
             except Exception:
                 line_ts = None
+
+        # Skip LRC meta tags, credit/footer lines, standalone instrumental cues, and upload/rip headers
+        if is_non_sung_metadata_line(stripped, line_ts=line_ts, sung_lines_so_far=line_idx):
+            if stanza_has_words:
+                stanza_idx += 1
+                stanza_has_words = False
+            continue
 
         # Remove bracketed/parenthetical tags like [Chorus], [Verse 1], [01:33.50], (x2)
         text = _SECTION_TAG_RE.sub(" ", stripped)

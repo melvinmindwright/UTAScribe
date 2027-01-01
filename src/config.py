@@ -4,7 +4,21 @@ from pathlib import Path
 from typing import Dict, Tuple
 
 
-UTASCRIBE_VERSION = "4.0.0-alpha37"
+UTASCRIBE_VERSION = "4.0.0-alpha39"
+
+
+def _derive_msi_version(semver: str) -> str:
+    """Derive a WiX 4-part numeric ProductVersion (major.minor.build.0) from UTASCRIBE_VERSION."""
+    import re
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-(?:alpha|beta|rc)(\d+))?$", semver.strip())
+    if not m:
+        raise ValueError(f"Unsupported UTASCRIBE_VERSION format for MSI: {semver!r}")
+    major, minor, patch, pre = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
+    build = int(pre) if pre is not None else patch
+    return f"{major}.{minor}.{build}.0"
+
+
+UTASCRIBE_MSI_VERSION = _derive_msi_version(UTASCRIBE_VERSION)
 
 VOICE_RANGE_PRESETS: Dict[str, Tuple[float, float]] = {
     "Low (Bass / Baritone: 60-850 Hz)": (60.0, 850.0),
@@ -88,7 +102,7 @@ def detect_hardware_defaults() -> dict:
             "vocal_preset": "melband_roformer_big_beta6x.ckpt",
             "dereverb_fallback_model": "stem-fission:dereverb-v1-Small",
             "skip_dereverb": False,
-            "summary": f"{gpu_name} ({vram_gb:.0f} GB VRAM) -> CUDA + Stem Fission v1-Large & dereverb-v1-Small",
+            "summary": f"{gpu_name} ({vram_gb:.0f} GB VRAM) -> CUDA + Mel-Band RoFormer & Stem Fission dereverb-v1-Small",
         }
     if cuda_ok and vram_gb >= 6.0 and has_sf:
         return {
@@ -102,13 +116,13 @@ def detect_hardware_defaults() -> dict:
             "vocal_preset": "melband_roformer_big_beta6x.ckpt",
             "dereverb_fallback_model": "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt",
             "skip_dereverb": False,
-            "summary": f"{gpu_name} ({vram_gb:.0f} GB VRAM) -> CUDA + BS-RoFormer & Anvuew De-Reverb",
+            "summary": f"{gpu_name} ({vram_gb:.0f} GB VRAM) -> CUDA + Mel-Band RoFormer & Anvuew De-Reverb",
         }
     return {
         "vocal_preset": "melband_roformer_big_beta6x.ckpt",
         "dereverb_fallback_model": "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt",
         "skip_dereverb": True,
-        "summary": "CPU mode -> BS-RoFormer (De-Reverb skipped by default for speed)",
+        "summary": "CPU mode -> Mel-Band RoFormer (De-Reverb skipped by default for speed)",
     }
 
 
@@ -181,6 +195,7 @@ class PipelineConfig:
 
     # Stage 3: Forced Alignment, P-Center Vowel-Onset Snap & Cross-Referencing
     lyric_aligner: str = "mms_fa"      # v3.7.3: "mms_fa" (stable default) | "hubertfa" (experimental, separate _HubertFA project)
+    phrase_sandbox_align: bool = True   # Default ON for English: 2D island-to-line matcher + emission-sliced CTC sandbox
     enable_pcenter_snap: bool = True   # v3.0: Snap consonant-initial word starts to acoustic vowel P-center
     enable_fcpe_onset_lock: bool = True  # v3.9.0: Lock post-rest & unvoiced-consonant starts to exact FCPE voicing onset
     fcpe_onset_max_shift_ms: float = 55.0  # v3.9.0: Max forward shift to lock onto FCPE voicing onset
@@ -225,3 +240,16 @@ VOCAL_LANGUAGE_PRESETS = {
     "English (en)": "en",
     "Japanese (ja — Alpha)": "ja",
 }
+
+
+def safe_project_slug(raw_stem: str, max_len: int = 56) -> str:
+    """Sanitize and deterministically truncate long audio filenames for Windows MAX_PATH safety."""
+    import hashlib, re
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", (raw_stem or "project").strip()).strip(" ._")
+    if not s:
+        s = "project"
+    if len(s) <= max_len:
+        return s
+    digest = hashlib.sha1(raw_stem.encode("utf-8", errors="ignore")).hexdigest()[:8]
+    keep = max(16, max_len - 9)
+    return f"{s[:keep].rstrip(' ._-')}_{digest}"

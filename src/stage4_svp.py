@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import uuid
 
-from .config import PipelineConfig
+from .config import UTASCRIBE_VERSION, PipelineConfig
 from .stage2_tempo_pitch import TimeAxis
 from .stage3_align import AlignedNote
 
@@ -107,6 +107,11 @@ def _empty_parameters() -> dict:
         "voicing": {"mode": "cubic", "points": []},
         "gender": {"mode": "cubic", "points": []},
     }
+
+
+
+def _portable_audio_ref(audio_path: Path, svp_out: Path) -> str:
+    return audio_path.resolve().as_posix()
 
 
 def _build_svp_dict(
@@ -250,7 +255,7 @@ def _build_svp_dict(
 
     tracks = [
         {
-            "name": "Lead Vocal (UTAScribe v4.0-alpha)" if vocal_language == "ja" else "Lead Vocal (UTAScribe v3.9)",
+            "name": f"Lead Vocal (UTAScribe v{UTASCRIBE_VERSION})",
             "dispColor": "ff4fa3ff",
             "dispOrder": 0,
             "renderEnabled": True,
@@ -294,7 +299,7 @@ def _build_svp_dict(
         inst_uuid = str(uuid.uuid4())
         tracks.append(
             {
-                "name": "Off-Vocal (BS-RoFormer)",
+                "name": "Off-Vocal (Mel-Band RoFormer)",
                 "dispColor": "ff4fd18b",
                 "dispOrder": 1,
                 "renderEnabled": False,
@@ -345,7 +350,7 @@ def _build_svp_dict(
                 "mixer": {
                     "gainDecibel": round(float(off_vocal_gain_db) - 1.5, 2),
                     "pan": 0.0,
-                    "mute": True,
+                    "mute": False,
                     "solo": False,
                     "display": True,
                 },
@@ -425,7 +430,7 @@ def write_svp(
     rel_audio = None
     if off_vocal_wav is not None and off_vocal_wav.exists():
         # Use resolved absolute forward-slash path so SynthV Studio 2 always loads off_vocal.wav immediately
-        rel_audio = str(off_vocal_wav.resolve()).replace("\\", "/")
+        rel_audio = off_vocal_wav.resolve().as_posix()
 
     # v3.9.0: Dynamic per-song mix calibration from off_vocal integrated LUFS
     off_gain_db = -6.0
@@ -439,7 +444,7 @@ def write_svp(
         and backing_vocals_wav is not None
         and backing_vocals_wav.exists()
     ):
-        backing_rel = str(backing_vocals_wav.resolve()).replace("\\", "/")
+        backing_rel = backing_vocals_wav.resolve().as_posix()
 
     use_pitch = cfg.svp_include_pitch_delta if include_pitch_delta is None else bool(include_pitch_delta)
     svp_obj = _build_svp_dict(
@@ -548,11 +553,11 @@ def convert_ustx_to_svp(
         audio_dur_sec = float(wp.get("file_duration_ms", 0.0)) / 1000.0
         if rel:
             cand = (ustx_path.parent / rel).resolve()
-            rel_audio = str(cand).replace("\\", "/") if cand.exists() else str(rel)
+            rel_audio = cand.as_posix() if cand.exists() else str(rel)
     if not rel_audio:
         fallback_off = (ustx_path.parent / "off_vocal.wav").resolve()
         if fallback_off.exists():
-            rel_audio = str(fallback_off).replace("\\", "/")
+            rel_audio = fallback_off.as_posix()
             if audio_dur_sec <= 0.0:
                 try:
                     import wave

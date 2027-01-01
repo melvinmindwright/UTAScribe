@@ -16,6 +16,7 @@ _KAKASI = None
 _KAKASI_TRIED = False
 
 _LRC_TIME_RE = re.compile(r"\[(\d{1,3}):(\d{2}(?:\.\d{1,3})?)\]")
+_LRC_OFFSET_RE = re.compile(r"^\s*\[offset:\s*([+-]?\d+(?:\.\d+)?)\s*\]\s*$", re.IGNORECASE)
 _LRC_META_LINE_RE = re.compile(r"^\s*\[(?:ti|ar|al|by|offset|re|ve|length):[^\]]*\]\s*$", re.IGNORECASE)
 _SECTION_TAG_RE = re.compile(r"\[[^\]]*\]|\([^)]*\)")
 _TIMESTAMP_OR_PUNCT_RE = re.compile(r"^[0-9:：.．\-—–/]+$")
@@ -128,8 +129,25 @@ def text_to_hiragana(text: str) -> str:
     return _kata_to_hira(prepped)
 
 
-def _extract_lrc_timestamp_and_clean_line(raw_line: str) -> Tuple[Optional[float], str]:
-    """Extract optional LRC [mm:ss.xx] timestamp (seconds) and strip tags/timestamps."""
+def _extract_lrc_offset_sec(lyrics_text: str) -> float:
+    """Parse optional LRC [offset:±ms] header (positive shifts timestamps earlier per LRC spec)."""
+    for raw_line in (lyrics_text or "").splitlines():
+        m = _LRC_OFFSET_RE.match(raw_line)
+        if m:
+            try:
+                return float(m.group(1)) / 1000.0
+            except Exception:
+                return 0.0
+    return 0.0
+
+
+def _extract_lrc_timestamp_and_clean_line(
+    raw_line: str,
+    offset_sec: float = 0.0,
+) -> Tuple[Optional[float], str]:
+    """Extract optional LRC [mm:ss.xx] timestamp (seconds) and strip tags/timestamps/metadata lines."""
+    from .lyrics import is_non_sung_metadata_line
+
     if _LRC_META_LINE_RE.match(raw_line):
         return None, ""
     line_start_sec: Optional[float] = None
@@ -138,9 +156,11 @@ def _extract_lrc_timestamp_and_clean_line(raw_line: str) -> Tuple[Optional[float
         try:
             mins = int(m.group(1))
             secs = float(m.group(2))
-            line_start_sec = mins * 60.0 + secs
+            line_start_sec = max(0.0, (mins * 60.0 + secs) - float(offset_sec))
         except Exception:
             line_start_sec = None
+    if is_non_sung_metadata_line(raw_line, line_ts=line_start_sec):
+        return None, ""
     cleaned = _LRC_TIME_RE.sub("", raw_line)
     cleaned = _SECTION_TAG_RE.sub("", cleaned).strip()
     return line_start_sec, cleaned
@@ -158,8 +178,9 @@ def tokenize_japanese_moras(lyrics_text: str) -> List[JapaneseMora]:
     moras: List[JapaneseMora] = []
     idx = 0
     sung_line_idx = 0
+    lrc_offset_sec = _extract_lrc_offset_sec(lyrics_text)
     for raw_line in (lyrics_text or "").splitlines():
-        line_start_sec, line = _extract_lrc_timestamp_and_clean_line(raw_line)
+        line_start_sec, line = _extract_lrc_timestamp_and_clean_line(raw_line, offset_sec=lrc_offset_sec)
         if not line:
             continue
 
@@ -723,9 +744,10 @@ def tokenize_japanese_words_and_moras(lyrics_text: str) -> Tuple[list, List[List
     mora_idx = 0
     word_idx = 0
     sung_line_idx = 0
+    lrc_offset_sec = _extract_lrc_offset_sec(lyrics_text)
 
     for raw_line in (lyrics_text or "").splitlines():
-        line_start_sec, line = _extract_lrc_timestamp_and_clean_line(raw_line)
+        line_start_sec, line = _extract_lrc_timestamp_and_clean_line(raw_line, offset_sec=lrc_offset_sec)
         if not line:
             continue
 
@@ -1096,27 +1118,29 @@ def _build_lyric_line_blocks(
             grouped[-1][1].append((wi, moras))
 
     # Split abnormally long un-newlined blocks (> max_block_moras) at word boundaries
-    chunked_lines: List[Tuple[int, List[Tuple[int, List[JapaneseMora]]]]] = []
+    chunked_lines: List[Tuple[int, List[Tuple[int, List[JapaneseMora]]], bool]] = []
     for li, items in grouped:
         total_m = sum(len(ms) for _, ms in items)
         if total_m <= max_block_moras:
-            chunked_lines.append((li, items))
+            chunked_lines.append((li, items, True))
             continue
         cur: List[Tuple[int, List[JapaneseMora]]] = []
         cur_m = 0
+        is_first = True
         for wi, ms in items:
             if cur and cur_m + len(ms) > max_block_moras:
-                chunked_lines.append((li, cur))
+                chunked_lines.append((li, cur, is_first))
+                is_first = False
                 cur = [(wi, ms)]
                 cur_m = len(ms)
             else:
                 cur.append((wi, ms))
                 cur_m += len(ms)
         if cur:
-            chunked_lines.append((li, cur))
+            chunked_lines.append((li, cur, is_first))
 
     blocks: List[_LyricLineBlock] = []
-    for li, items in chunked_lines:
+    for li, items, is_first_chunk in chunked_lines:
         moras: List[JapaneseMora] = []
         lrc_start: Optional[float] = None
         mms_starts: List[Tuple[float, float]] = []
@@ -1125,7 +1149,7 @@ def _build_lyric_line_blocks(
 
         for wi, ms in items:
             moras.extend(ms)
-            if lrc_start is None and ms[0].line_start_sec is not None:
+            if is_first_chunk and lrc_start is None and ms[0].line_start_sec is not None:
                 lrc_start = float(ms[0].line_start_sec)
             aw = aligned_by_idx.get(wi)
             if aw is not None:
@@ -1146,10 +1170,6 @@ def _build_lyric_line_blocks(
             sorted_c = sorted(confs, reverse=True)
             top_k = max(1, (len(sorted_c) + 1) // 2)
             mms_conf = sum(sorted_c[:top_k]) / float(top_k)
-            # Guard against MMS_FA pulling a line >4s early before its LRC timestamp
-            if lrc_start is not None and mms_anchor_start < (lrc_start - 4.0):
-                mms_anchor_start = lrc_start
-                mms_conf = min(mms_conf, 0.10)
 
         blocks.append(
             _LyricLineBlock(
@@ -1162,6 +1182,85 @@ def _build_lyric_line_blocks(
             )
         )
     return blocks
+
+
+def _calibrate_and_validate_lrc_blocks(
+    blocks: List[_LyricLineBlock],
+    raw_slots: List[Tuple[float, float, int]],
+) -> None:
+    """Validate and globally offset-calibrate LRC anchors against acoustic MMS_FA / vocal slots.
+
+    - Consistent clean LRC (|median_delta| <= 1.5s, MAD <= 1.5s): preserved unchanged.
+    - Consistent uniform intro/master shift (1.5s < |median_delta| <= 15.0s, MAD <= 1.5s,
+      >=70% inliers within ±2.5s): shifts all LRC timestamps by median_delta.
+    - Non-uniform cut/drift/version mismatch (MAD > 1.5s, |median_delta| > 15.0s, or
+      <60% inliers): soft-falls-back by clearing lrc_start_sec so onset+CTC+MMS_FA align cleanly.
+    - Per-line outlier guard: even when global LRC passes, individual lines diverging >4.5s from
+      a confident MMS_FA anchor (>=0.25) soft-fall-back to audio alignment.
+    """
+    timed_blocks = [b for b in blocks if b.lrc_start_sec is not None]
+    if len(timed_blocks) < 2 or not raw_slots:
+        return
+
+    from statistics import median
+
+    deltas = [
+        float(b.mms_anchor_start) - float(b.lrc_start_sec)
+        for b in timed_blocks
+        if b.mms_anchor_start is not None and b.mms_confidence >= 0.20
+    ]
+
+    if len(deltas) >= 3:
+        med_delta = float(median(deltas))
+        abs_devs = [abs(d - med_delta) for d in deltas]
+        mad = float(median(abs_devs))
+        inlier_ratio = sum(1 for dev in abs_devs if dev <= 2.5) / float(len(deltas))
+
+        if abs(med_delta) <= 1.5 and mad <= 1.5 and inlier_ratio >= 0.60:
+            pass
+        elif 1.5 < abs(med_delta) <= 15.0 and mad <= 1.5 and inlier_ratio >= 0.70:
+            for b in timed_blocks:
+                b.lrc_start_sec = max(0.0, float(b.lrc_start_sec) + med_delta)
+            print(
+                f"[Stage 3-JA] Calibrated global LRC offset: {med_delta:+.2f}s "
+                f"(MAD={mad:.2f}s, inliers={inlier_ratio:.0%}, n={len(deltas)})."
+            )
+        else:
+            for b in blocks:
+                b.lrc_start_sec = None
+            print(
+                f"[Stage 3-JA] LRC mismatch detected (median_delta={med_delta:+.2f}s, "
+                f"MAD={mad:.2f}s, inliers={inlier_ratio:.0%}); falling back to soft audio/CTC alignment."
+            )
+            return
+
+        demoted = 0
+        for b in timed_blocks:
+            if (
+                b.lrc_start_sec is not None
+                and b.mms_anchor_start is not None
+                and b.mms_confidence >= 0.25
+                and abs(float(b.lrc_start_sec) - float(b.mms_anchor_start)) > 4.5
+            ):
+                b.lrc_start_sec = None
+                demoted += 1
+        if demoted:
+            print(
+                f"[Stage 3-JA] Soft-demoted {demoted} discordant LRC line(s) "
+                "(>4.5s from confident audio anchor)."
+            )
+        return
+
+    # Sparse / low-confidence MMS_FA (e.g. fast UTAU): run span sanity guard against vocal track end
+    last_vocal_end = float(raw_slots[-1][1])
+    max_lrc = max(float(b.lrc_start_sec) for b in timed_blocks)
+    if max_lrc > last_vocal_end + 5.0:
+        for b in blocks:
+            b.lrc_start_sec = None
+        print(
+            f"[Stage 3-JA] LRC extends past vocal end ({max_lrc:.1f}s > {last_vocal_end:.1f}s); "
+            "falling back to soft onset/CTC alignment."
+        )
 
 
 _JP_VOWEL_CHARS = ("a", "i", "u", "e", "o", "n")
@@ -1249,6 +1348,12 @@ def _build_note_acoustic_profiles(
             raw_v = part.mean(axis=0)
 
         max_v = float(raw_v.max())
+        if float(seg.max()) < -6.5:
+            # Dead / <blank>-dominated CTC frames (<0.15% vowel prob): emit neutral scores
+            # so noise-floor log-probs never inject spurious vowel/consonant preferences.
+            vowel_costs.append((0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+            cons_costs.append({})
+            continue
         # Relative cost: top vowel = -0.75 (strong reward), 2.4+ log-prob gap = +1.65 (strong penalty)
         v_c = tuple(round(min(2.4, max(0.0, max_v - float(val))) - 0.75, 4) for val in raw_v)
         vowel_costs.append(v_c)
@@ -1372,6 +1477,302 @@ def _align_line_moras_acoustically(
     return slots
 
 
+def _recover_zero_coverage_island_spans(
+    blocks: List[_LyricLineBlock],
+    line_spans: List[Tuple[int, int]],
+    raw_slots: List[Tuple[float, float, int]],
+    gap_after: List[float],
+    skip_cost_prefix: List[float],
+    start_boundary_adj: List[float],
+    end_boundary_adj: List[float],
+    vowel_costs: Optional[List[Tuple[float, ...]]],
+    cons_costs: Optional[List[dict[str, float]]],
+    phrase_gap_sec: float = 0.85,
+) -> None:
+    """Localized onset-first DP recovery for major vocal islands with 0 MMS/CTC coverage.
+
+    Only activates when BOTH:
+      1. A major singing island (>=8 notes, >=5.0s, bounded by >2.2s gaps) has 0 confident
+         MMS/LRC anchor coverage (or <25% active CTC vowel coverage), AND
+      2. Overlapping or bordering lines suffer onset_ctc_dp_count_mismatch.
+
+    Commits recovered monotonic spans only when total mora-count error strictly improves
+    without increasing mismatch flags, leaving well-aligned tracks and un-lyriced solos untouched.
+    """
+    n_lines = len(blocks)
+    n_notes = len(raw_slots)
+    if n_lines == 0 or n_notes == 0 or len(line_spans) != n_lines:
+        return
+
+    def _is_mismatch(i: int) -> bool:
+        s, e = line_spans[i]
+        m = len(blocks[i].moras)
+        return abs((e - s) - m) >= max(4, int(0.40 * m))
+
+    # Build major vocal islands (same 2.2s gap definition as bleed-island detection)
+    major_islands: List[Tuple[int, int]] = []
+    cl_start = 0
+    while cl_start < n_notes:
+        cl_end = cl_start
+        while cl_end + 1 < n_notes and gap_after[cl_end] <= 2.2:
+            cl_end += 1
+        isl_s, isl_e = cl_start, cl_end + 1
+        isl_dur = raw_slots[isl_e - 1][1] - raw_slots[isl_s][0]
+        if (isl_e - isl_s) >= 8 and isl_dur >= 5.0:
+            major_islands.append((isl_s, isl_e))
+        cl_start = isl_e
+
+    if not major_islands:
+        return
+
+    has_ctc = vowel_costs is not None and cons_costs is not None
+    INF = 1e18
+
+    for isl_s, isl_e in major_islands:
+        isl_start = raw_slots[isl_s][0]
+        isl_end = raw_slots[isl_e - 1][1]
+
+        has_anchor_cov = any(
+            (b.lrc_start_sec is not None and (isl_start - 1.5) <= b.lrc_start_sec <= (isl_end + 1.5))
+            or (
+                b.mms_anchor_start is not None
+                and b.mms_confidence >= 0.12
+                and (isl_start - 1.5) <= b.mms_anchor_start <= (isl_end + 1.5)
+            )
+            for b in blocks
+        )
+        has_ctc_cov = True
+        if has_ctc and vowel_costs is not None:
+            active_ctc = sum(1 for j in range(isl_s, isl_e) if any(v != 0.0 for v in vowel_costs[j]))
+            has_ctc_cov = (active_ctc / float(isl_e - isl_s)) >= 0.25
+
+        if has_anchor_cov and has_ctc_cov:
+            continue
+
+        covered_in_isl = sum(max(0, min(e, isl_e) - max(s, isl_s)) for s, e in line_spans)
+        ov = [i for i, (s, e) in enumerate(line_spans) if min(e, isl_e) > max(s, isl_s)]
+
+        if ov:
+            l_lo, l_hi = ov[0], ov[-1]
+        else:
+            split_l = next((i for i, (s, _e) in enumerate(line_spans) if s >= isl_e), n_lines)
+            left_idx = (split_l - 1) if split_l > 0 else None
+            right_idx = split_l if split_l < n_lines else None
+            left_bad = (left_idx is not None) and (
+                _is_mismatch(left_idx)
+                or (blocks[left_idx].lrc_start_sec is None and blocks[left_idx].mms_confidence < 0.15)
+            )
+            right_bad = (right_idx is not None) and (
+                _is_mismatch(right_idx)
+                or (blocks[right_idx].lrc_start_sec is None and blocks[right_idx].mms_confidence < 0.15)
+            )
+            if left_bad and right_bad:
+                l_lo, l_hi = left_idx, right_idx
+            elif left_bad:
+                l_lo = l_hi = left_idx
+            elif right_bad:
+                l_lo = l_hi = right_idx
+            else:
+                continue
+
+        # Expand outward across contiguous mismatched / un-anchored lines (bounded at 8 lines per side)
+        steps = 0
+        while l_lo > 0 and steps < 8:
+            prev_i = l_lo - 1
+            if _is_mismatch(prev_i) or (blocks[prev_i].lrc_start_sec is None and blocks[prev_i].mms_confidence < 0.15):
+                l_lo = prev_i
+                steps += 1
+            else:
+                break
+        steps = 0
+        while (l_hi + 1) < n_lines and steps < 8:
+            nxt_i = l_hi + 1
+            if _is_mismatch(nxt_i) or (blocks[nxt_i].lrc_start_sec is None and blocks[nxt_i].mms_confidence < 0.15):
+                l_hi = nxt_i
+                steps += 1
+            else:
+                break
+
+        old_flags = sum(1 for i in range(l_lo, l_hi + 1) if _is_mismatch(i))
+        if old_flags == 0:
+            continue
+
+        left_bound = line_spans[l_lo - 1][1] if l_lo > 0 else 0
+        right_bound = line_spans[l_hi + 1][0] if (l_hi + 1) < n_lines else n_notes
+        n_lo = max(left_bound, min(line_spans[l_lo][0], isl_s))
+        n_hi = min(right_bound, max(line_spans[l_hi][1], isl_e))
+
+        sub_blocks = blocks[l_lo : l_hi + 1]
+        sub_n_lines = len(sub_blocks)
+        sub_n_notes = n_hi - n_lo
+        if sub_n_notes < sub_n_lines:
+            continue
+
+        # Local monotonic onset-first DP (unrestricted search_win, non-tapered real-island skip)
+        loc_layers: List[dict[int, Tuple[float, int, int]]] = []
+        failed = False
+        for li_sub, blk in enumerate(sub_blocks):
+            m_cnt = len(blk.moras)
+            min_k = max(1, int(m_cnt * 0.40))
+            max_k = min(sub_n_notes, max(m_cnt + 6, int(m_cnt * 1.90) + 4))
+            rem_lines = sub_n_lines - 1 - li_sub
+
+            ac_probes: List[Tuple[int, float, int, str, int]] = []
+            if has_ctc:
+                mora_ph = [_extract_mora_phonemes(m.romaji) for m in blk.moras]
+                used_m: set[int] = set()
+                for off, w in ((0, 1.50), (1, 1.15), (2, 0.90)):
+                    if off < m_cnt and off not in used_m:
+                        c, v = mora_ph[off]
+                        ac_probes.append((off, w, 0, c, v))
+                        used_m.add(off)
+                for off, w in ((0, 1.50), (1, 1.15), (2, 0.90)):
+                    mi_end = m_cnt - 1 - off
+                    if mi_end >= 0 and mi_end not in used_m:
+                        c, v = mora_ph[mi_end]
+                        ac_probes.append((off, w, 2, c, v))
+                        used_m.add(mi_end)
+                for frac in (0.38, 0.62):
+                    mi_mid = int(round(frac * (m_cnt - 1)))
+                    if 0 < mi_mid < m_cnt - 1 and mi_mid not in used_m:
+                        c, v = mora_ph[mi_mid]
+                        ac_probes.append((mi_mid, 0.85, 1, c, v))
+                        used_m.add(mi_mid)
+
+            if li_sub == 0:
+                prev_ends = [n_lo]
+                min_s = n_lo
+            else:
+                prev_layer = loc_layers[li_sub - 1]
+                if not prev_layer:
+                    failed = True
+                    break
+                prev_ends = sorted(prev_layer.keys())
+                min_s = prev_ends[0]
+
+            max_s = n_hi - 1 - rem_lines
+            best_into_s: dict[int, Tuple[float, int]] = {}
+            if li_sub == 0:
+                for s in range(min_s, max_s + 1):
+                    t_cost = (skip_cost_prefix[s] - skip_cost_prefix[n_lo]) + start_boundary_adj[s]
+                    best_into_s[s] = (t_cost, n_lo)
+            else:
+                prev_layer = loc_layers[li_sub - 1]
+                for s in range(min_s, max_s + 1):
+                    best_c = INF
+                    best_pe = -1
+                    s_adj = start_boundary_adj[s]
+                    for pe in prev_ends:
+                        if pe > s:
+                            break
+                        tot = prev_layer[pe][0] + (skip_cost_prefix[s] - skip_cost_prefix[pe]) + s_adj
+                        if tot < best_c:
+                            best_c = tot
+                            best_pe = pe
+                    if best_pe >= 0:
+                        best_into_s[s] = (best_c, best_pe)
+
+            if not best_into_s:
+                failed = True
+                break
+
+            cur_layer: dict[int, Tuple[float, int, int]] = {}
+            denom_m = float(max(1, m_cnt - 1))
+            lrc_t = blk.lrc_start_sec
+
+            for s, (in_cost, best_pe) in best_into_s.items():
+                a_cost = 0.0
+                if lrc_t is not None:
+                    diff = abs(raw_slots[s][0] - lrc_t)
+                    huber = diff if diff <= 4.0 else (4.0 + (diff - 4.0) * 0.25)
+                    a_cost = huber * 0.35
+
+                max_e = min(n_hi - rem_lines, s + max_k)
+                min_e = min(max_e, s + min_k)
+                running_max_gap = 0.0
+                for idx_g in range(s, min_e - 1):
+                    if gap_after[idx_g] > running_max_gap:
+                        running_max_gap = gap_after[idx_g]
+
+                for e in range(min_e, max_e + 1):
+                    if e - 2 >= s and (e - 2) >= (min_e - 1):
+                        if gap_after[e - 2] > running_max_gap:
+                            running_max_gap = gap_after[e - 2]
+
+                    k = e - s
+                    count_cost = abs(k - m_cnt) * 1.25
+                    if k < m_cnt * 0.55:
+                        count_cost += (m_cnt * 0.55 - k) * 1.4
+                    elif k > m_cnt * 1.25:
+                        count_cost += (k - m_cnt * 1.25) * 1.65
+
+                    gap_pen = (running_max_gap - phrase_gap_sec) * 14.0 if running_max_gap > phrase_gap_sec else 0.0
+                    end_adj = end_boundary_adj[e]
+
+                    ac_cost = 0.0
+                    if has_ctc and ac_probes and vowel_costs is not None and cons_costs is not None:
+                        km1 = k - 1
+                        for param, w, mode, lead_c, v_idx in ac_probes:
+                            if mode == 0:
+                                ni = s + param if param <= km1 else (e - 1)
+                            elif mode == 2:
+                                ni = (e - 1 - param) if param <= km1 else s
+                            else:
+                                ni = s + int(round((param / denom_m) * km1))
+                            c_pen = cons_costs[ni].get(lead_c, 0.0) if lead_c else 0.0
+                            ac_cost += w * (vowel_costs[ni][v_idx] + c_pen)
+
+                    total_cost = in_cost + a_cost + count_cost + gap_pen + end_adj + ac_cost
+                    prev_best = cur_layer.get(e)
+                    if prev_best is None or total_cost < prev_best[0]:
+                        cur_layer[e] = (total_cost, s, best_pe)
+
+            if len(cur_layer) > 120:
+                cur_layer = dict(sorted(cur_layer.items(), key=lambda kv: kv[1][0])[:120])
+            loc_layers.append(cur_layer)
+
+        if failed or not loc_layers or not loc_layers[-1]:
+            continue
+
+        best_e = min(
+            loc_layers[-1].items(),
+            key=lambda kv: kv[1][0] + (skip_cost_prefix[n_hi] - skip_cost_prefix[kv[0]]),
+        )[0]
+        new_spans: List[Tuple[int, int]] = [(0, 0)] * sub_n_lines
+        cur_e = best_e
+        for li_sub in range(sub_n_lines - 1, -1, -1):
+            _c, s_i, pe_i = loc_layers[li_sub][cur_e]
+            new_spans[li_sub] = (s_i, cur_e)
+            cur_e = pe_i
+
+        old_err = sum(
+            abs((line_spans[i][1] - line_spans[i][0]) - len(blocks[i].moras))
+            for i in range(l_lo, l_hi + 1)
+        )
+        new_err = sum(
+            abs((e - s) - len(sub_blocks[k].moras))
+            for k, (s, e) in enumerate(new_spans)
+        )
+        new_flags = sum(
+            1
+            for k, (s, e) in enumerate(new_spans)
+            if abs((e - s) - len(sub_blocks[k].moras)) >= max(4, int(0.40 * len(sub_blocks[k].moras)))
+        )
+        new_covered_in_isl = sum(max(0, min(e, isl_e) - max(s, isl_s)) for s, e in new_spans)
+
+        if (
+            new_err < old_err
+            and new_flags <= old_flags
+            and (covered_in_isl > 0 or new_covered_in_isl > 0 or new_err <= old_err * 0.70)
+        ):
+            line_spans[l_lo : l_hi + 1] = new_spans
+            print(
+                f"[Stage 3-JA] Zero-coverage island recovery ({isl_start:.1f}s-{isl_end:.1f}s, "
+                f"{isl_e - isl_s} notes): lines {l_lo}-{l_hi} mismatch {old_err} -> {new_err} "
+                f"(flags {old_flags} -> {new_flags})."
+            )
+
+
 def build_japanese_notes_onset_first(
     word_mora_groups: List[List[JapaneseMora]],
     aligned_mms_words: list,
@@ -1419,6 +1820,7 @@ def build_japanese_notes_onset_first(
     blocks = _build_lyric_line_blocks(word_mora_groups, aligned_mms_words)
     if not blocks:
         return [], []
+    _calibrate_and_validate_lrc_blocks(blocks, raw_slots)
 
     n_lines = len(blocks)
     n_notes = len(raw_slots)
@@ -1577,7 +1979,17 @@ def build_japanese_notes_onset_first(
                 continue
             cand_s.append(s)
 
+        if not cand_s and blk.lrc_start_sec is not None and blk.mms_anchor_start is not None:
+            # Soft fallback when an LRC timestamp has no vocal notes inside search_win
+            anchor_t = blk.mms_anchor_start
+            anchor_w = 0.0
+            for s in range(min_s, max_s + 1):
+                if abs(raw_slots[s][0] - anchor_t) <= 15.0:
+                    cand_s.append(s)
+
         if not cand_s:
+            if blk.lrc_start_sec is not None:
+                anchor_w = 0.0
             exp_s = int((cum_moras / max(1, total_moras_all)) * n_notes)
             lo_s = max(min_s, exp_s - 45)
             hi_s = min(max_s, exp_s + 45)
@@ -1585,28 +1997,60 @@ def build_japanese_notes_onset_first(
 
         best_into_s: dict[int, Tuple[float, int]] = {}
         if l_idx == 0:
+            has_conf_anchor = (
+                anchor_t is not None
+                and anchor_w > 0.0
+                and (blk.lrc_start_sec is not None or blk.mms_confidence >= 0.25)
+            )
+            anchor_floor_cost = 0.0
+            if has_conf_anchor:
+                s_floor = next(
+                    (i for i in range(n_notes) if raw_slots[i][0] >= (anchor_t - 0.5)),
+                    0,
+                )
+                anchor_floor_cost = skip_cost_prefix[s_floor]
             for s in cand_s:
-                t_cost = skip_cost_prefix[s] + start_boundary_adj[s]
+                if has_conf_anchor:
+                    intro_skip = max(0.0, skip_cost_prefix[s] - anchor_floor_cost)
+                else:
+                    intro_skip = skip_cost_prefix[s]
+                    if intro_skip > 14.0:
+                        intro_skip = 14.0 + (intro_skip - 14.0) * 0.10
+                t_cost = intro_skip + start_boundary_adj[s]
                 best_into_s[s] = (t_cost, 0)
         else:
             prev_layer = dp_layers[l_idx - 1]
-            for s in cand_s:
-                best_c = INF
-                best_pe = -1
-                s_adj = start_boundary_adj[s]
-                for pe in prev_ends:
-                    if pe > s:
-                        break
-                    if (real_skip_prefix[s] - real_skip_prefix[pe]) > 16:
-                        continue
-                    prev_cost = prev_layer[pe][0]
-                    trans = (skip_cost_prefix[s] - skip_cost_prefix[pe]) + s_adj
-                    tot = prev_cost + trans
-                    if tot < best_c:
-                        best_c = tot
-                        best_pe = pe
-                if best_pe >= 0:
-                    best_into_s[s] = (best_c, best_pe)
+            def _populate_transitions(s_list, max_real_skip):
+                out_map = {}
+                for s in s_list:
+                    best_c = INF
+                    best_pe = -1
+                    s_adj = start_boundary_adj[s]
+                    for pe in prev_ends:
+                        if pe > s:
+                            break
+                        r_skip = real_skip_prefix[s] - real_skip_prefix[pe]
+                        if r_skip > max_real_skip:
+                            continue
+                        prev_cost = prev_layer[pe][0]
+                        raw_skip_c = skip_cost_prefix[s] - skip_cost_prefix[pe]
+                        # Cap/taper skip penalty across genuine multi-bar instrumental/ad-lib breaks (>10 notes)
+                        if raw_skip_c > 28.0:
+                            raw_skip_c = 28.0 + (raw_skip_c - 28.0) * 0.18
+                        trans = raw_skip_c + s_adj
+                        tot = prev_cost + trans
+                        if tot < best_c:
+                            best_c = tot
+                            best_pe = pe
+                    if best_pe >= 0:
+                        out_map[s] = (best_c, best_pe)
+                return out_map
+
+            best_into_s = _populate_transitions(cand_s, 48)
+            if not best_into_s:
+                # Bridge/solo exceeded search_win or 48 ad-lib notes: widen to all valid monotonic starts
+                all_valid_s = list(range(min_s, max_s + 1))
+                best_into_s = _populate_transitions(all_valid_s, n_notes)
 
         cur_layer: dict[int, Tuple[float, int, int]] = {}
         denom_m = float(max(1, m_cnt - 1))
@@ -1692,6 +2136,19 @@ def build_japanese_notes_onset_first(
         _cost, s_idx, prev_e = dp_layers[l_idx][cur_e]
         line_spans[l_idx] = (s_idx, cur_e)
         cur_e = prev_e
+
+    _recover_zero_coverage_island_spans(
+        blocks=blocks,
+        line_spans=line_spans,
+        raw_slots=raw_slots,
+        gap_after=gap_after,
+        skip_cost_prefix=skip_cost_prefix,
+        start_boundary_adj=start_boundary_adj,
+        end_boundary_adj=end_boundary_adj,
+        vowel_costs=vowel_costs,
+        cons_costs=cons_costs,
+        phrase_gap_sec=phrase_gap_sec,
+    )
 
     # Step 4: Intra-line acoustic mora-to-note mapping (preserving exact pitches & onsets)
     mapped_slots: List[Tuple[float, float, int, str, bool]] = []

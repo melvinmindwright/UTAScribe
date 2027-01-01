@@ -6,7 +6,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-from .config import PipelineConfig
+from .config import UTASCRIBE_VERSION, PipelineConfig
 from .stage2_tempo_pitch import PitchTrack, TimeAxis, hz_to_midi_float
 from .stage3_align import AlignedNote
 
@@ -284,7 +284,7 @@ def write_ustx(
         {
             "phonemizer": cfg.phonemizer,
             "renderer_settings": {},
-            "track_name": "Lead Vocal (UTAScribe v3.0)",
+            "track_name": f"Lead Vocal (UTAScribe v{UTASCRIBE_VERSION})",
             "track_color": "Blue",
             "mute": False,
             "solo": False,
@@ -300,7 +300,7 @@ def write_ustx(
             {
                 "phonemizer": "OpenUtau.Core.DefaultPhonemizer",
                 "renderer_settings": {},
-                "track_name": "Off-Vocal (BS-RoFormer)",
+                "track_name": "Off-Vocal (Mel-Band RoFormer)",
                 "track_color": "Green",
                 "mute": False,
                 "solo": False,

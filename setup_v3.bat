@@ -1,7 +1,7 @@
 @echo off
 setlocal
 echo ============================================================
-echo   UTAScribe v3.0.2 — Isolated Windows RTX 4090 Installer
+echo   UTAScribe v4.0.0-alpha39 — Isolated Windows Setup
 echo   (Leaves your existing v2.6 folder completely untouched!)
 echo ============================================================
 echo.
@@ -22,7 +22,7 @@ call venv3\Scripts\activate.bat
 python -m pip install --upgrade pip wheel setuptools
 
 echo.
-echo [2/4] Installing UTAScribe v3.0 dependencies (audio-separator, torchfcpe, pyworld, gradio)...
+echo [2/4] Installing UTAScribe v4.0.0-alpha39 dependencies (audio-separator, torchfcpe, pyworld, gradio)...
 pip install -r requirements_v3.txt
 
 echo.

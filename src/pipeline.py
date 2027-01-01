@@ -37,6 +37,16 @@ def _wav_duration_ms(wav_path: Path) -> float:
 
 def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Path:
 
+    # v4.0.0-alpha39: Auto-switch to Japanese mode if lyrics contain Kana/Kanji while 'en' is selected
+    if getattr(cfg, "vocal_language", "en") == "en" and lyrics_path and Path(lyrics_path).exists():
+        try:
+            import re as _re_ja
+            _sample_lrc = Path(lyrics_path).read_text(encoding="utf-8", errors="ignore")
+            if len(_re_ja.findall(r"[\u3040-\u30ff\u4e00-\u9fff]", _sample_lrc)) >= 3:
+                cfg.vocal_language = "ja"
+                print("          [Lyrics] Auto-detected Japanese Kana/Kanji script -> switching vocal_language to 'ja'.")
+        except Exception:
+            pass
     # v4.0.0: Isolated Japanese mode check (no-op for English)
     if getattr(cfg, "vocal_language", "en") == "ja":
         try:
@@ -46,7 +56,8 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
         except Exception:
             pass
     t0 = time.perf_counter()
-    base_project_name = song_path.stem
+    from .config import safe_project_slug
+    base_project_name = safe_project_slug(song_path.stem)
     use_hubertfa = getattr(cfg, "lyric_aligner", "mms_fa") == "hubertfa"
     project_name = f"{base_project_name}_HubertFA" if use_hubertfa else base_project_name
     work_dir = cfg.output_dir / project_name
@@ -104,7 +115,7 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
     note_extractor_used = "heuristic"
     if getattr(cfg, "note_extractor", "heuristic") in ("game_large", "game_small"):
         try:
-            from .stage2_game import extract_notes_with_game
+            from .stage2_game import extract_notes_with_game, recover_game_phrase_end_holds
 
             print(f"[Stage 2B] Extracting singing MIDI notes with OpenVPI {cfg.note_extractor} (ONNX)...")
             game_notes = extract_notes_with_game(
@@ -118,6 +129,12 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
                 raw_notes = game_notes
                 note_extractor_used = cfg.note_extractor
                 print(f"[Stage 2B] OpenVPI {cfg.note_extractor} extracted {len(raw_notes)} singing notes.")
+                if not is_japanese:
+                    # Recover loud continuously voiced FCPE holds dropped early by GAME before >=1.5s rests.
+                    # Scoped strictly to English so Japanese onset-first mora-to-note DP remains 100% isolated.
+                    raw_notes, _rec_tails = recover_game_phrase_end_holds(raw_notes, pitch_track, cfg)
+                    if _rec_tails > 0:
+                        print(f"[Stage 2B] Recovered {_rec_tails} sustained phrase-end vocal hold(s) via FCPE.")
             else:
                 print("[Stage 2B] OpenVPI GAME returned 0 notes; falling back to classic F0 heuristic slicer.")
         except Exception as exc:
@@ -134,6 +151,7 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
         pcenter_shifted = 0
         fcpe_onsets_locked = 0
         lyric_aligner_fallback_reason = None
+        phrase_sandbox_diag = None
 
         if is_japanese:
             from .stage3_align import AlignedNote
@@ -188,20 +206,34 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
             print(f"[Stage 3-JA] ({lyric_aligner_used}) Mapped {len(jp_moras)} moras ({len(jp_words)} words) -> {len(aligned_notes)} SynthV romaji notes.")
         else:
             lyric_aligner_used = "mms_wav2vec2"
-            rough_words = run_mms_forced_alignment(align_wav, words, cfg, raw_notes=raw_notes, pitch_track=pitch_track)
-            aligned_words = rough_words
-            if getattr(cfg, "lyric_aligner", "hubertfa") == "hubertfa" and rough_words:
-                try:
-                    from .stage3_hubertfa import run_hubertfa_lyric_alignment
+            skipped_spans = None
+            if getattr(cfg, "phrase_sandbox_align", True):
+                from .stage3_sandbox import run_english_phrase_sandbox_alignment
 
-                    # v3.8.1: Feed clean dry vocal (lead_dry.wav) to HubertFA rather than the 18%-reverb
-                    # lead_align.wav stem so its power-curve edge detector gets crisp vowel/consonant edges.
-                    aligned_words = run_hubertfa_lyric_alignment(stems.lead_dry_wav, words, rough_words, cfg)
-                    lyric_aligner_used = "hubertfa_en_v2"
-                except Exception as exc:
-                    lyric_aligner_fallback_reason = str(exc)
-                    print(f"[Stage 3 - HubertFA] Fallback to MMS_FA ({exc})")
-                    aligned_words = rough_words
+                aligned_words, skipped_spans, phrase_sandbox_diag = run_english_phrase_sandbox_alignment(
+                    align_wav,
+                    words,
+                    cfg,
+                    raw_notes=raw_notes,
+                    pitch_track=pitch_track,
+                )
+                rough_words = aligned_words
+                lyric_aligner_used = "mms_phrase_sandbox"
+            else:
+                rough_words = run_mms_forced_alignment(align_wav, words, cfg, raw_notes=raw_notes, pitch_track=pitch_track)
+                aligned_words = rough_words
+                if getattr(cfg, "lyric_aligner", "hubertfa") == "hubertfa" and rough_words:
+                    try:
+                        from .stage3_hubertfa import run_hubertfa_lyric_alignment
+
+                        # v3.8.1: Feed clean dry vocal (lead_dry.wav) to HubertFA rather than the 18%-reverb
+                        # lead_align.wav stem so its power-curve edge detector gets crisp vowel/consonant edges.
+                        aligned_words = run_hubertfa_lyric_alignment(stems.lead_dry_wav, words, rough_words, cfg)
+                        lyric_aligner_used = "hubertfa_en_v2"
+                    except Exception as exc:
+                        lyric_aligner_fallback_reason = str(exc)
+                        print(f"[Stage 3 - HubertFA] Fallback to MMS_FA ({exc})")
+                        aligned_words = rough_words
             # v3.8.1: Skip MMS_FA's P-center onset shift when HubertFA already aligned exact phonemes
             if cfg.enable_pcenter_snap and aligned_words and lyric_aligner_used != "hubertfa_en_v2":
                 aligned_words, pcenter_shifted = refine_pcenter_word_onsets(
@@ -212,7 +244,12 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
                     aligned_words, pitch_track, cfg
                 )
             aligned_notes, flags = cross_reference_lyrics_and_notes(
-                raw_notes, aligned_words, time_axis, cfg, pitch_track=pitch_track
+                raw_notes,
+                aligned_words,
+                time_axis,
+                cfg,
+                pitch_track=pitch_track,
+                skipped_spans=skipped_spans,
             )
         expr_track = _expr_future.result()
 
@@ -305,6 +342,8 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
         "flagged_count": len(flags),
         "flags": [asdict(f) if is_dataclass(f) else f for f in flags],
     }
+    if phrase_sandbox_diag is not None:
+        report["phrase_sandbox"] = phrase_sandbox_diag
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     print(f"\n[DONE] Created OpenUTAU project: {ustx_path}")
@@ -320,13 +359,19 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="UTAScribe v3.0: Local GPU Song + Lyrics -> OpenUTAU (.ustx) & SynthV Studio 2 (.svp)"
+        description=f"UTAScribe v{UTASCRIBE_VERSION}: Local GPU Song + Lyrics -> OpenUTAU (.ustx) & SynthV Studio 2 (.svp)"
     )
     parser.add_argument("song", type=Path, help="Input song (.mp3, .wav, .flac, .m4a)")
     parser.add_argument("lyrics", type=Path, help="Plain English lyrics (.txt)")
     parser.add_argument("--out", type=Path, default=Path("output"), help="Output directory")
     parser.add_argument("--f0-backend", choices=["auto", "fcpe", "swiftf0"], default="auto", help="F0 backend (default: auto -> FCPE CUDA then SwiftF0)")
     parser.add_argument("--lyric-aligner", choices=["mms_fa", "hubertfa"], default="mms_fa", help="Stage 3 lyric aligner (default: mms_fa stable)")
+    parser.add_argument(
+        "--phrase-sandbox",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="English 2D island-to-line matcher + emission-sliced CTC sandbox (default: on; pass --no-phrase-sandbox to disable)",
+    )
     parser.add_argument("--no-deecho", action="store_true", help="Use classic dereverb instead of v3.0 Dereverb-Echo Mel-Band RoFormer")
     parser.add_argument("--no-pcenter", action="store_true", help="Disable acoustic P-center vowel-onset snap")
     parser.add_argument("--expr-strength", type=float, default=0.75, help="Human expression envelope strength 0.0-1.0 (default: 0.75)")
@@ -362,6 +407,7 @@ def main() -> None:
         output_dir=args.out,
         f0_backend=args.f0_backend,
         lyric_aligner=args.lyric_aligner,
+        phrase_sandbox_align=args.phrase_sandbox,
         use_deecho_model=not args.no_deecho,
         enable_pcenter_snap=not args.no_pcenter,
         enable_human_expression=args.expr_strength > 0.0,

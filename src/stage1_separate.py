@@ -426,7 +426,7 @@ def separate_and_clean_vocals(
         and lead_dry_target.exists()
         and _rms_db(lead_dry_target) > -45.0
     ):
-        print(f"[Stage 1] Reusing cached v3.0 ({mode_tag}) off_vocal.wav and lead_dry.wav")
+        print(f"[Stage 1] Reusing cached ({mode_tag}) off_vocal.wav and lead_dry.wav")
         cached_raw = raw_vocals_clean if raw_vocals_clean.exists() else lead_dry_target
         cached_align = lead_dry_target
         if not cfg.skip_dereverb and cfg.consonant_restore_mix > 0.0:
@@ -468,7 +468,10 @@ def separate_and_clean_vocals(
             else:
                 sep_main = _build_separator(cfg.model_cache_dir, step1a_dir, ensemble_preset=cfg.vocal_preset)
                 sep_main.load_model()
-            main_paths = _resolve_outputs(step1a_dir, sep_main.separate(str(song_path)))
+            step1a_in = step1a_dir / f'input_audio{song_path.suffix.lower() or ".wav"}'
+            if not step1a_in.exists():
+                shutil.copy2(song_path, step1a_in)
+            main_paths = _resolve_outputs(step1a_dir, sep_main.separate(str(step1a_in)))
             del sep_main
             _release_cuda_cache()
 

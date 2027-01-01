@@ -483,7 +483,7 @@ def run_mms_forced_alignment(
                     still_collapsed, _ = _detect_alignment_collapse(recovered, vocal_islands)
                     old_conf = sum(a.confidence for a in aligned) / float(len(aligned))
                     new_conf = sum(a.confidence for a in recovered) / float(len(recovered))
-                    if (not still_collapsed) or (new_conf > old_conf + 0.03):
+                    if (not still_collapsed and new_conf >= old_conf - 0.03) or (new_conf > old_conf + 0.03):
                         print(
                             f"          [Recovery] Vocal-island alignment succeeded "
                             f"(avg confidence {old_conf:.3f} -> {new_conf:.3f})."
@@ -1061,6 +1061,62 @@ def _snap_words_to_note_boundaries(
                             confidence=prev_aw.confidence,
                             syllable_spans=_clamp_syls(prev_aw.syllable_spans, prev_aw.start_sec, n_cur.end_sec),
                         )
+            break
+
+    # Generalized confidence-scaled backward pitch-step snap for blind <blank> words (conf < 0.08):
+    # When CTC emits <blank>, Viterbi places the word start arbitrarily inside a sustained belted span.
+    # If aw.start_sec lands inside an unclaimed pitch-changing note (n_cur.midi_note != n_prev.midi_note)
+    # within a confidence-scaled tolerance while prev_aw already covers its syllable/duration floor
+    # on preceding note(s), snap aw.start_sec to the clean pitch-step onset instead of bisecting it.
+    for idx_aw in range(1, len(snapped)):
+        aw = snapped[idx_aw]
+        prev_aw = snapped[idx_aw - 1]
+        if aw.confidence >= 0.08 or aw.syllable_spans:
+            continue
+        if getattr(aw.word, "line_index", 0) != getattr(prev_aw.word, "line_index", 0):
+            continue
+        ws = aw.start_sec
+        blind_tol = 0.25 + (1.0 - aw.confidence / 0.08) * 0.50
+        prev_syls = max(1, int(prev_aw.word.syllables))
+        prev_floor = max(0.20, 0.16 * prev_syls)
+        for n_idx in range(1, len(sorted_notes)):
+            n_cur = sorted_notes[n_idx]
+            n_prev = sorted_notes[n_idx - 1]
+            if not (n_cur.start_sec + 0.05 < ws < n_cur.end_sec - 0.08):
+                continue
+            shift_s = ws - n_cur.start_sec
+            if (
+                shift_s <= blind_tol
+                and n_cur.midi_note != n_prev.midi_note
+                and prev_aw.start_sec < n_cur.start_sec - 0.02
+                and (n_cur.start_sec - prev_aw.start_sec) >= prev_floor
+                and (aw.end_sec - n_cur.start_sec) >= 0.10
+            ):
+                # Never steal a multi-syllable preceding word's remaining syllable note(s) on large snaps
+                if prev_syls >= 2 and shift_s > snap_window_sec:
+                    prev_notes_before = sum(
+                        1
+                        for pn in sorted_notes[:n_idx]
+                        if pn.end_sec > prev_aw.start_sec + 0.04 and pn.start_sec < n_cur.start_sec - 0.02
+                    )
+                    if prev_notes_before < prev_syls:
+                        break
+                new_start = n_cur.start_sec
+                snapped[idx_aw] = AlignedWord(
+                    word=aw.word,
+                    start_sec=new_start,
+                    end_sec=aw.end_sec,
+                    confidence=aw.confidence,
+                    syllable_spans=(),
+                )
+                if prev_aw.end_sec > new_start:
+                    snapped[idx_aw - 1] = AlignedWord(
+                        word=prev_aw.word,
+                        start_sec=prev_aw.start_sec,
+                        end_sec=max(prev_aw.start_sec + 0.06, new_start),
+                        confidence=prev_aw.confidence,
+                        syllable_spans=prev_aw.syllable_spans,
+                    )
             break
 
     return snapped
@@ -3135,6 +3191,7 @@ def cross_reference_lyrics_and_notes(
     time_axis: TimeAxis,
     cfg: PipelineConfig,
     pitch_track=None,
+    skipped_spans: Optional[List[Tuple[float, float]]] = None,
 ) -> Tuple[List[AlignedNote], List[AlignmentFlag]]:
     """Cross-reference pitch notes with aligned words by timestamp overlap.
 
@@ -3202,6 +3259,11 @@ def cross_reference_lyrics_and_notes(
         sorted_aws = sorted(aligned_words, key=lambda a: a.start_sec)
         remaining_unmatched: List[RawNote] = []
         for note in sorted(unmatched_notes, key=lambda n: n.start_sec):
+            if skipped_spans:
+                n_mid = 0.5 * (note.start_sec + note.end_sec)
+                if any(sp0 <= n_mid <= sp1 for sp0, sp1 in skipped_spans):
+                    remaining_unmatched.append(note)
+                    continue
             prev_idx = -1
             for idx_a, aw in enumerate(sorted_aws):
                 if aw.start_sec <= note.start_sec:
