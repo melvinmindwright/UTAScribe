@@ -131,6 +131,7 @@ def _build_svp_dict(
     backing_rel_path: Optional[str] = None,
     backing_duration_sec: float = 0.0,
     vocal_language: str = "en",
+    meters: Optional[List[Tuple[int, int, int]]] = None,
 ) -> dict:
     """Build a valid Synthesizer V Studio 2 AI (.svp, v146) JSON dictionary.
 
@@ -146,14 +147,24 @@ def _build_svp_dict(
         for pos, bpm in (tempos or [(0, 120.0)])
     ]
 
-    # Rebalance crushed same-pitch 2-syllable splits (e.g. "isn't" 47ms + "+" 353ms on same tone)
+    # Rebalance crushed same-pitch 2-syllable splits using local BPM at each note
     rebalanced = [list(t) for t in notes_tuples]
-    bpm0 = float(tempos[0][1]) if tempos else 120.0
-    ticks_per_ms = (bpm0 * float(resolution)) / 60000.0
-    crushed_thresh_ticks = max(20, int(round(80.0 * ticks_per_ms)))
+    sorted_tempos = sorted(tempos or [(0, 120.0)], key=lambda x: x[0])
+
+    def _local_ticks_per_ms(tick_pos: int) -> float:
+        bpm_loc = float(sorted_tempos[0][1])
+        for tp, tb in sorted_tempos:
+            if tp <= tick_pos:
+                bpm_loc = float(tb)
+            else:
+                break
+        return (bpm_loc * float(resolution)) / 60000.0
+
     for idx in range(len(rebalanced) - 1):
         p1, d1, t1, l1 = rebalanced[idx]
         p2, d2, t2, l2 = rebalanced[idx + 1]
+        tpms_local = _local_ticks_per_ms(p1)
+        crushed_thresh_ticks = max(20, int(round(80.0 * tpms_local)))
         if (
             l2 == "+"
             and l1 not in ("+", "+~", "-")
@@ -161,7 +172,7 @@ def _build_svp_dict(
             and 0 <= (p2 - (p1 + d1)) <= 20
             and d1 < crushed_thresh_ticks
             and d2 >= int(2.2 * d1)
-            and (d1 + d2) >= int(160.0 * ticks_per_ms)
+            and (d1 + d2) >= int(160.0 * tpms_local)
         ):
             total_span = (p2 + d2) - p1
             new_d1 = max(d1, int(round(total_span * 0.42)))
@@ -191,9 +202,10 @@ def _build_svp_dict(
                 note_phonemes[idx_p] = " ".join(syl_phs)
             idx_p = j_p
             continue
-        # v3.9.3: Held "to" (>= 170ms) uses full vowel "t uw" ("too") instead of reduced "t ah" ("tuh")
-        if raw_l == "to" and ticks_per_ms > 0.0 and str(vocal_language).lower().startswith("en"):
-            dur_ms_to = rebalanced[idx_p][1] / ticks_per_ms
+        # v3.9.3: Held "to" (>= 170ms at local BPM) uses full vowel "t uw" ("too") instead of reduced "t ah" ("tuh")
+        if raw_l == "to" and str(vocal_language).lower().startswith("en"):
+            tpms_to = _local_ticks_per_ms(rebalanced[idx_p][0])
+            dur_ms_to = rebalanced[idx_p][1] / tpms_to if tpms_to > 0.0 else 0.0
             if dur_ms_to >= 170.0:
                 note_phonemes[idx_p] = "t uw"
         idx_p += 1
@@ -383,10 +395,14 @@ def _build_svp_dict(
             }
         )
 
+    meter_entries = [
+        {"index": int(idx), "numerator": int(num), "denominator": int(den)}
+        for idx, num, den in (meters or [(0, 4, 4)])
+    ]
     return {
         "version": 146,
         "time": {
-            "meter": [{"index": 0, "numerator": 4, "denominator": 4}],
+            "meter": meter_entries,
             "tempo": tempo_entries,
         },
         "library": [],
@@ -464,6 +480,7 @@ def write_svp(
         backing_rel_path=backing_rel,
         backing_duration_sec=backing_vocals_duration_ms / 1000.0,
         vocal_language=getattr(cfg, "vocal_language", "en"),
+        meters=[(int(m.bar_index), int(m.numerator), int(m.denominator)) for m in time_axis.meters],
     )
 
     output_svp.parent.mkdir(parents=True, exist_ok=True)
@@ -491,6 +508,18 @@ def convert_ustx_to_svp(
 
     raw_tempos = data.get("tempos") or [{"position": 0, "bpm": float(data.get("bpm", 120.0))}]
     tempos = [(int(t.get("position", 0)), float(t.get("bpm", 120.0))) for t in raw_tempos]
+    raw_ts = data.get("time_signatures")
+    if raw_ts:
+        ustx_meters = [
+            (
+                max(0, int(ts.get("bar_position", 0))),
+                max(1, int(ts.get("beat_per_bar", 4))),
+                int(ts.get("beat_unit", 4)) if int(ts.get("beat_unit", 4)) in (2, 4, 8, 16) else 4,
+            )
+            for ts in raw_ts
+        ]
+    else:
+        ustx_meters = [(0, max(1, int(data.get("beat_per_bar", 4))), int(data.get("beat_unit", 4)))]
 
     voice_parts = data.get("voice_parts") or []
     notes_tuples: List[Tuple[int, int, int, str]] = []
@@ -580,6 +609,7 @@ def convert_ustx_to_svp(
         singer_name=singer_name,
         vocal_mode=vocal_mode,
         vocal_language="ja" if any(ord(ch) >= 0x3040 for ch in project_name) else "en",
+        meters=ustx_meters,
     )
 
     dest_svp.parent.mkdir(parents=True, exist_ok=True)

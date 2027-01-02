@@ -277,7 +277,8 @@ def write_ustx(
     from ruamel.yaml import YAML
 
     total_ticks = max((n.position_tick + n.duration_tick for n in notes), default=1920)
-    bar_ticks = cfg.resolution * 4
+    last_m = time_axis.meters[-1]
+    bar_ticks = last_m.numerator * ((cfg.resolution * 4) // last_m.denominator)
     part_duration = ((total_ticks // bar_ticks) + 2) * bar_ticks
 
     tracks = [
@@ -375,14 +376,21 @@ def write_ustx(
         "ustx_version": "0.6",
         "resolution": cfg.resolution,
         "bpm": float(time_axis.tempos[0].bpm),
-        "beat_per_bar": 4,
-        "beat_unit": 4,
+        "beat_per_bar": int(time_axis.meters[0].numerator),
+        "beat_unit": int(time_axis.meters[0].denominator),
         "expressions": _default_expressions(),
         "exp_selectors": ["dyn", "pitd", "tenc", "brec", "voic"],
         "exp_primary": 0,
         "exp_secondary": 1,
         "key": 0,
-        "time_signatures": [{"bar_position": 0, "beat_per_bar": 4, "beat_unit": 4}],
+        "time_signatures": [
+            {
+                "bar_position": int(m.bar_index),
+                "beat_per_bar": int(m.numerator),
+                "beat_unit": int(m.denominator),
+            }
+            for m in time_axis.meters
+        ],
         "tempos": [
             {"position": int(t.position_tick), "bpm": float(t.bpm)}
             for t in time_axis.tempos
@@ -436,16 +444,37 @@ def write_legacy_ust(
 
     cursor_tick = 0
     idx = 0
+    pending_tempos = [t for t in time_axis.tempos[1:] if int(t.position_tick) > 0]
+    t_ptr = 0
+
+    def _pop_tempo_at_or_before(tick_pos: int) -> Optional[float]:
+        nonlocal t_ptr
+        val = None
+        while t_ptr < len(pending_tempos) and int(pending_tempos[t_ptr].position_tick) <= tick_pos:
+            val = float(pending_tempos[t_ptr].bpm)
+            t_ptr += 1
+        return val
+
     for n in notes:
-        if n.position_tick > cursor_tick:
-            rest_len = n.position_tick - cursor_tick
+        while n.position_tick > cursor_tick:
+            next_tp = (
+                int(pending_tempos[t_ptr].position_tick)
+                if t_ptr < len(pending_tempos) and int(pending_tempos[t_ptr].position_tick) < n.position_tick
+                else None
+            )
+            seg_end = next_tp if (next_tp is not None and next_tp > cursor_tick) else n.position_tick
+            rest_len = seg_end - cursor_tick
             lines.extend([
                 f"[#{idx:04d}]",
                 f"Length={rest_len}",
                 "Lyric=R",
                 "NoteNum=60",
             ])
+            tp_bpm = _pop_tempo_at_or_before(cursor_tick)
+            if tp_bpm is not None:
+                lines.append(f"Tempo={tp_bpm:.2f}")
             idx += 1
+            cursor_tick = seg_end
         lines.extend([
             f"[#{idx:04d}]",
             f"Length={n.duration_tick}",
@@ -457,6 +486,9 @@ def write_legacy_ust(
             "Intensity=100",
             "Modulation=0",
         ])
+        tp_bpm = _pop_tempo_at_or_before(n.position_tick)
+        if tp_bpm is not None:
+            lines.append(f"Tempo={tp_bpm:.2f}")
         idx += 1
         cursor_tick = n.position_tick + n.duration_tick
 

@@ -13,12 +13,24 @@ import numpy as np
 from .config import PipelineConfig
 
 
+BLICKS_PER_QUARTER = 705_600_000
+
+
 @dataclass(frozen=True)
 class TempoPoint:
     """OpenUTAU tempo event at an exact tick position."""
 
     position_tick: int
     bpm: float
+
+
+@dataclass(frozen=True)
+class MeterPoint:
+    """Time signature event anchored at a 0-based bar index."""
+
+    bar_index: int
+    numerator: int = 4
+    denominator: int = 4
 
 
 @dataclass(frozen=True)
@@ -41,9 +53,19 @@ class PitchTrack:
 
 
 class TimeAxis:
-    """Piecewise-linear seconds <-> OpenUTAU ticks (480 ticks/quarter) converter."""
+    """Piecewise-linear seconds <-> OpenUTAU ticks (480 PPQ) & SynthV blicks (705.6M PPQ) converter."""
 
-    def __init__(self, tempos: List[TempoPoint], resolution: int = 480) -> None:
+    def __init__(
+        self,
+        tempos: List[TempoPoint],
+        resolution: int = 480,
+        meters: Optional[List[MeterPoint]] = None,
+        backend: str = "beat_this",
+        regime: str = "constant",
+        coherence: Optional[float] = None,
+        dominant_meter: Optional[str] = None,
+        primary_bpm: Optional[float] = None,
+    ) -> None:
         if not tempos:
             tempos = [TempoPoint(position_tick=0, bpm=120.0)]
         sorted_t = sorted(tempos, key=lambda t: t.position_tick)
@@ -52,13 +74,35 @@ class TimeAxis:
         self.tempos = sorted_t
         self.resolution = resolution
 
+        if not meters:
+            norm_m = [MeterPoint(bar_index=0, numerator=4, denominator=4)]
+        else:
+            by_bar: dict[int, MeterPoint] = {}
+            for m in sorted(meters, key=lambda x: x.bar_index):
+                b_idx = max(0, int(m.bar_index))
+                num = max(1, int(m.numerator))
+                den = int(m.denominator) if int(m.denominator) in (2, 4, 8, 16) else 4
+                by_bar[b_idx] = MeterPoint(bar_index=b_idx, numerator=num, denominator=den)
+            norm_m = [by_bar[k] for k in sorted(by_bar.keys())]
+            if norm_m[0].bar_index != 0:
+                norm_m.insert(0, MeterPoint(bar_index=0, numerator=norm_m[0].numerator, denominator=norm_m[0].denominator))
+        self.meters: List[MeterPoint] = norm_m
+        self.backend: str = backend
+        self.regime: str = regime
+        self.coherence: Optional[float] = coherence
+        self.dominant_meter: str = dominant_meter or f"{self.meters[0].numerator}/{self.meters[0].denominator}"
+        self.primary_bpm: float = float(primary_bpm) if primary_bpm is not None else float(self.tempos[0].bpm)
+
         self.segment_start_sec: List[float] = [0.0]
+        self.segment_start_blick: List[float] = [0.0]
+        blicks_per_tick = float(BLICKS_PER_QUARTER) / float(self.resolution)
         for i in range(1, len(self.tempos)):
             prev = self.tempos[i - 1]
             cur = self.tempos[i]
             dticks = cur.position_tick - prev.position_tick
             dsec = (dticks / self.resolution) * (60.0 / prev.bpm)
             self.segment_start_sec.append(self.segment_start_sec[-1] + dsec)
+            self.segment_start_blick.append(float(cur.position_tick) * blicks_per_tick)
 
     def sec_to_tick(self, sec: float) -> int:
         if sec <= 0.0:
@@ -88,6 +132,37 @@ class TimeAxis:
         sec_per_tick = (60.0 / seg_tempo.bpm) / self.resolution
         return seg_sec + (tick - seg_tempo.position_tick) * sec_per_tick
 
+    def sec_to_blick(self, sec: float) -> int:
+        """Exact piecewise conversion from audio seconds to SynthV blicks (705.6M/quarter)."""
+        if sec <= 0.0:
+            return 0
+        idx = 0
+        for i in range(len(self.segment_start_sec)):
+            if self.segment_start_sec[i] <= sec:
+                idx = i
+            else:
+                break
+        seg_sec = self.segment_start_sec[idx]
+        seg_blick = self.segment_start_blick[idx]
+        blicks_per_sec = (self.tempos[idx].bpm / 60.0) * float(BLICKS_PER_QUARTER)
+        return int(round(seg_blick + (sec - seg_sec) * blicks_per_sec))
+
+    def blick_to_sec(self, blick: int) -> float:
+        """Exact piecewise conversion from SynthV blicks (705.6M/quarter) to audio seconds."""
+        if blick <= 0:
+            return 0.0
+        bf = float(blick)
+        idx = 0
+        for i in range(len(self.segment_start_blick)):
+            if self.segment_start_blick[i] <= bf:
+                idx = i
+            else:
+                break
+        seg_blick = self.segment_start_blick[idx]
+        seg_sec = self.segment_start_sec[idx]
+        sec_per_blick = (60.0 / self.tempos[idx].bpm) / float(BLICKS_PER_QUARTER)
+        return seg_sec + (bf - seg_blick) * sec_per_blick
+
     def bpm_at_tick(self, tick: int) -> float:
         if tick <= 0:
             return float(self.tempos[0].bpm)
@@ -105,11 +180,35 @@ class TimeAxis:
         bpm = self.bpm_at_tick(at_tick)
         return int(round((ms / 1000.0) * (bpm / 60.0) * self.resolution))
 
-    def tick_to_bar_beat(self, tick: int, beats_per_bar: int = 4) -> Tuple[int, float]:
-        total_beats = max(0.0, tick / self.resolution)
-        bar = int(total_beats // beats_per_bar) + 1
-        beat = (total_beats % beats_per_bar) + 1.0
-        return bar, round(beat, 2)
+    def tick_to_bar_beat(self, tick: int, beats_per_bar: Optional[int] = None) -> Tuple[int, float]:
+        t = max(0, int(tick))
+        if beats_per_bar is not None:
+            total_beats = t / self.resolution
+            bar = int(total_beats // beats_per_bar) + 1
+            beat = (total_beats % beats_per_bar) + 1.0
+            return bar, round(beat, 2)
+        cur_tick = 0
+        cur_bar = 0
+        meters = self.meters
+        for i, m in enumerate(meters):
+            unit_ticks = (self.resolution * 4) // m.denominator
+            bar_ticks = m.numerator * unit_ticks
+            if i + 1 < len(meters):
+                bars_in_seg = max(0, meters[i + 1].bar_index - m.bar_index)
+                seg_ticks = bars_in_seg * bar_ticks
+                if t < cur_tick + seg_ticks:
+                    rem = t - cur_tick
+                    b_off = rem // bar_ticks
+                    beat_f = ((rem % bar_ticks) / float(unit_ticks)) + 1.0
+                    return cur_bar + int(b_off) + 1, round(beat_f, 2)
+                cur_tick += seg_ticks
+                cur_bar += bars_in_seg
+            else:
+                rem = t - cur_tick
+                b_off = rem // bar_ticks
+                beat_f = ((rem % bar_ticks) / float(unit_ticks)) + 1.0
+                return cur_bar + int(b_off) + 1, round(beat_f, 2)
+        return 1, 1.0
 
 
 def hz_to_midi_float(hz: float) -> float:
@@ -262,6 +361,20 @@ def extract_tempo_map(
     FFmpeg-decoded temporary WAV when ``audio_path`` uses a container such as ``.m4a``
     that ``beat_this`` / ``soundfile`` cannot open directly on Windows.
     """
+    backend = str(getattr(cfg, "beat_backend", "beat_this") or "beat_this").strip().lower()
+    fallback_note = ""
+    if backend in ("phaseit", "auto"):
+        from .stage2_phaseit import extract_phaseit_tempo_map
+
+        print(f"[Stage 2A] Tracking beats, tempo & meter (PhaseIt, mode={backend})...")
+        ta_pi, pi_reason = extract_phaseit_tempo_map(
+            audio_path, cfg, fallback_wav=fallback_wav, auto_mode=(backend == "auto")
+        )
+        if ta_pi is not None:
+            return ta_pi
+        fallback_note = f"auto_fallback: {pi_reason}" if backend == "auto" else f"phaseit_fallback: {pi_reason}"
+        print(f"[Stage 2A] Falling back to beat_this ({pi_reason}).")
+
     print("[Stage 2A] Tracking beats & tempo map (beat_this)...")
     tmp_wav: Optional[Path] = None
     try:
@@ -314,10 +427,16 @@ def extract_tempo_map(
             bpm_norm_max=cfg.bpm_norm_max,
         )
         print(f"          Detected primary BPM: {tempos[0].bpm} ({len(tempos)} tempo point(s))")
-        return TimeAxis(tempos, resolution=cfg.resolution)
+        bt_label = f"beat_this ({fallback_note})" if fallback_note else "beat_this"
+        return TimeAxis(
+            tempos,
+            resolution=cfg.resolution,
+            backend=bt_label,
+            regime="constant" if len(tempos) == 1 else "dynamic",
+        )
     except Exception as exc:
         print(f"[Stage 2A] Warning: beat_this failed ({exc}); falling back to {cfg.default_bpm} BPM.")
-        return TimeAxis([TempoPoint(0, cfg.default_bpm)], resolution=cfg.resolution)
+        return TimeAxis([TempoPoint(0, cfg.default_bpm)], resolution=cfg.resolution, backend="fallback", regime="constant")
     finally:
         if tmp_wav is not None:
             try:

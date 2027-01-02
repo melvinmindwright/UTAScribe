@@ -369,10 +369,10 @@ def cap_japanese_note_holds(
     """Cap runaway '+' tails (>2.2s) and reverb-bloated regular mora notes (>2.8s)."""
     if not notes:
         return notes
-    max_plus_ticks = max(120, int(round(time_axis.sec_to_tick(max_hold_sec) - time_axis.sec_to_tick(0.0))))
-    max_reg_ticks = max(180, int(round(time_axis.sec_to_tick(max_regular_note_sec) - time_axis.sec_to_tick(0.0))))
     out = []
     for n in notes:
+        max_plus_ticks = max(120, time_axis.ms_to_ticks(max_hold_sec * 1000.0, at_tick=n.position_tick))
+        max_reg_ticks = max(180, time_axis.ms_to_ticks(max_regular_note_sec * 1000.0, at_tick=n.position_tick))
         if (
             out
             and n.lyric == "n"

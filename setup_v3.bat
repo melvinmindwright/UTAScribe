@@ -1,7 +1,7 @@
 @echo off
 setlocal
 echo ============================================================
-echo   UTAScribe v4.0.0-alpha39 — Isolated Windows Setup
+echo   UTAScribe v4.0.0-alpha40 — Isolated Windows Setup
 echo   (Leaves your existing v2.6 folder completely untouched!)
 echo ============================================================
 echo.
@@ -22,7 +22,7 @@ call venv3\Scripts\activate.bat
 python -m pip install --upgrade pip wheel setuptools
 
 echo.
-echo [2/4] Installing UTAScribe v4.0.0-alpha39 dependencies (audio-separator, torchfcpe, pyworld, gradio)...
+echo [2/4] Installing UTAScribe v4.0.0-alpha40 dependencies (audio-separator, torchfcpe, pyworld, gradio)...
 pip install -r requirements_v3.txt
 
 echo.

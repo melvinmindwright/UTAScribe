@@ -483,7 +483,7 @@ def _ui_run_studio(
         last_ds_steps=int(ds_steps),
         last_automix_preset=am_preset_label,
         last_phonemizer=phonemizer_label,
-        constant_bpm=bool(constant_bpm),
+        lock_constant_bpm=bool(constant_bpm),
         last_tempo_scale=tempo_scale_label,
         last_voice_preset=voice_preset_label,
         keep_backing=bool(keep_backing),
@@ -1383,7 +1383,7 @@ def build_ui() -> gr.Blocks:
 
     default_export_ust = bool(st.get("export_ust", True))
     default_export_svp = bool(st.get("export_svp", True))
-    default_const_bpm = bool(st.get("constant_bpm", True))
+    default_const_bpm = bool(st.get("lock_constant_bpm", False))
     default_keep_backing = bool(st.get("keep_backing", True))
     default_karaoke = bool(st.get("enable_karaoke_lead", False))
     default_keep_adlibs = bool(st.get("keep_adlibs", False))
@@ -1627,7 +1627,11 @@ def build_ui() -> gr.Blocks:
                                 label="F0 Pitch Engine",
                             )
                         with gr.Row():
-                            const_bpm_cb = gr.Checkbox(value=default_const_bpm, label="Constant Median BPM")
+                            const_bpm_cb = gr.Checkbox(
+                                value=default_const_bpm,
+                                label="Lock Single Constant BPM",
+                                info="Auto tempo (PhaseIt) already keeps steady songs constant while preserving real multi-BPM changes. Check to force 1 BPM everywhere.",
+                            )
                             keep_backing_cb = gr.Checkbox(value=default_keep_backing, label="Keep Backup Vocals in Off-Vocal")
                             karaoke_cb = gr.Checkbox(value=default_karaoke, label="Strip Backup from Lead")
                             keep_adlibs_cb = gr.Checkbox(value=default_keep_adlibs, label='Keep Ad-Libs ("a")')

@@ -1,8 +1,8 @@
 # UTAScribe Studio
 
-> **Status: Experimental / Public Preview (`v4.0.0-alpha39`)** — UTAScribe is under active development. The default English pipeline (`MMS_FA` Phrase-Sandboxed Alignment + `OpenVPI GAME` + `FCPE`) and Japanese (`ja`) alpha pipeline produce ready-to-edit vocal projects, while newer features like `HubertFA` singing alignment are tagged `(Experimental)`. Bug reports, edge-case songs, and pull requests are welcome!
+> **Status: Experimental / Public Preview (`v4.0.0-alpha40`)** — UTAScribe is under active development. The default English pipeline (`MMS_FA` Phrase-Sandboxed Alignment + `OpenVPI GAME` + `FCPE`) and Japanese (`ja`) alpha pipeline produce ready-to-edit vocal projects, while newer features like `HubertFA` singing alignment are tagged `(Experimental)`. Bug reports, edge-case songs, and pull requests are welcome!
 
-**UTAScribe** (`v4.0.0-alpha39`) is a free, local, 1-click vocal transcription, tuning, and Auto-Mix studio for **Synthesizer V Studio 2** (`.svp`), **OpenUTAU** (`.ustx`), and **classic UTAU** (`.ust`). Drop in any mixed song and its lyrics, and UTAScribe separates the lead vocal, detects tempo, extracts neural singing MIDI, continuous pitch/expression curves, and aligned syllable/mora notes — ready to open and render immediately.
+**UTAScribe** (`v4.0.0-alpha40`) is a free, local, 1-click vocal transcription, tuning, and Auto-Mix studio for **Synthesizer V Studio 2** (`.svp`), **OpenUTAU** (`.ustx`), and **classic UTAU** (`.ust`). Drop in any mixed song and its lyrics, and UTAScribe separates the lead vocal, detects tempo, extracts neural singing MIDI, continuous pitch/expression curves, and aligned syllable/mora notes — ready to open and render immediately.
 
 > **Non-Commercial Model Weights Notice:** UTAScribe's source code is open source, and no model weights are bundled in this repository. On first run, the app automatically downloads third-party pretrained models — including **OpenVPI `GAME` v1.0.3** (`CC BY-NC-SA 4.0`), **Meta `MMS_FA`** (`CC BY-NC 4.0`), and optional **SingAlign / HubertFA** (`CC BY-NC-SA 4.0`) — which are licensed for **non-commercial use only**. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full licenses and attributions.
 
@@ -17,7 +17,7 @@
    - Stems are cached per song so re-runs skip separation automatically.
 
 2. **Stage 2 — Tempo, Neural Singing MIDI & Expression**
-   - **Beats & Tempo Map:** `CPJKU/beat_this` detects tempo and beat grid.
+   - **Beats, Tempo & Meter Map (`auto` default):** Runs **Alluja `PhaseIt` v1.0** ONNX (`Apache 2.0`, auto-cached under `models/phaseit/`) for constant-BPM studio tracks and sustained multi-BPM plateau songs with integer time-signature / pre-roll support, and automatically falls back to **`CPJKU/beat_this`** on rubato or low-coherence tracks.
    - **Neural Singing MIDI (`OpenVPI GAME` v1.0.3):** `game_large` (default), `game_small`, or `heuristic` fallback runs locally via ONNX Runtime (`onnxruntime-gpu>=1.20.1,<1.22` for CUDA 12.1):
      - `encoder.onnx` and `segmenter.onnx` run on **`CUDAExecutionProvider`** (with DirectML/CPU fallback).
      - `dur2bd.onnx`, `bd2dur.onnx`, and `estimator.onnx` run on **`CPUExecutionProvider`** so 0-width `ReduceSum` axes never trip CUDA kernels.
@@ -52,7 +52,7 @@
 
 ### Option A — Windows Installer (`.msi`)
 
-Download and run **`UTAScribe-v4.0.0-alpha39-x64.msi`** from the Releases page, then launch **UTAScribe Studio** from the Start Menu or Desktop shortcut. On first launch, `first_run_setup.ps1` automatically provisions:
+Download and run **`UTAScribe-v4.0.0-alpha40-x64.msi`** from the Releases page, then launch **UTAScribe Studio** from the Start Menu or Desktop shortcut. On first launch, `first_run_setup.ps1` automatically provisions:
 - Microsoft VC++ Runtime (if missing) & portable FFmpeg (if missing)
 - Isolated Python 3.11.9 virtual environment (`venv3`) via `uv`
 - PyTorch `2.5.1+cu121` / `torchaudio==2.5.1+cu121` / `torchvision==0.20.1+cu121`

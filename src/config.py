@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Dict, Tuple
 
 
-UTASCRIBE_VERSION = "4.0.0-alpha39"
+UTASCRIBE_VERSION = "4.0.0-alpha40"
 
 
 def _derive_msi_version(semver: str) -> str:
@@ -168,6 +168,7 @@ class PipelineConfig:
     game_seg_threshold: float = 0.2
     game_seg_radius: int = 2
     game_est_threshold: float = 0.2
+    beat_backend: str = "auto"  # "auto" (default: PhaseIt w/ beat_this fallback) | "beat_this" | "phaseit"
     constant_bpm: bool = False
     default_bpm: float = 120.0
     bpm_multiplier: float = 1.0  # 0.5 = half-time, 1.0 = normal, 2.0 = double-time

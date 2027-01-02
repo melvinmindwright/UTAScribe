@@ -48,6 +48,16 @@ If you fork, redistribute, or use UTAScribe, please respect the license terms of
 
 * **Notice:** Pretrained weights are for non-commercial use only and are downloaded automatically by `torchaudio` on first run.
 
+### Alluja LLC `PhaseIt` v1.0 *(Optional / Auto Beat, Tempo & Meter Tracker)*
+
+* **Authors / Credit:** Jack Hogan / Alluja LLC
+
+* **Upstream Repositories:** https://github.com/Alluja-LLC/PhaseIt and https://huggingface.co/alluja/PhaseIt
+
+* **License:** **Apache License 2.0** (code and pretrained `phaseit.onnx` weights)
+
+* **Notice:** Un-gated public ONNX model (~82 MB, downloaded on demand into `models/phaseit/` only when `--beat-backend phaseit` or `auto` is selected). The 50 FPS dual-resolution mel extractor and RTS Kalman PLL / 27-state multi-meter Viterbi decoder in `src/stage2_phaseit.py` are adapted from `Alluja-LLC/PhaseIt` under the Apache License 2.0.
+
 ### CPJKU `beat_this`
 
 * **Authors / Credit:** Francesco Foscarin, Jan Schlüter, Gerhard Widmer (Institute of Computational Perception, JKU Linz)

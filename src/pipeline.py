@@ -317,7 +317,12 @@ def run_pipeline(song_path: Path, lyrics_path: Path, cfg: PipelineConfig) -> Pat
         "utascribe_version": UTASCRIBE_VERSION,
         "project": project_name,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
-        "primary_bpm": time_axis.tempos[0].bpm,
+        "primary_bpm": round(float(getattr(time_axis, "primary_bpm", time_axis.tempos[0].bpm)), 2),
+        "beat_backend": getattr(time_axis, "backend", "beat_this"),
+        "tempo_regime": getattr(time_axis, "regime", "constant"),
+        "tempo_coherence": getattr(time_axis, "coherence", None),
+        "dominant_meter": getattr(time_axis, "dominant_meter", "4/4"),
+        "tempo_points": len(time_axis.tempos),
         "f0_backend": pitch_track.backend,
         "note_extractor": note_extractor_used,
         "lyric_aligner": lyric_aligner_used,
@@ -375,6 +380,12 @@ def main() -> None:
     parser.add_argument("--no-deecho", action="store_true", help="Use classic dereverb instead of v3.0 Dereverb-Echo Mel-Band RoFormer")
     parser.add_argument("--no-pcenter", action="store_true", help="Disable acoustic P-center vowel-onset snap")
     parser.add_argument("--expr-strength", type=float, default=0.75, help="Human expression envelope strength 0.0-1.0 (default: 0.75)")
+    parser.add_argument(
+        "--beat-backend",
+        choices=["beat_this", "phaseit", "auto"],
+        default="auto",
+        help="Stage 2A beat/tempo tracker (default: auto -> PhaseIt w/ beat_this fallback)",
+    )
     parser.add_argument("--constant-bpm", action="store_true", help="Use single median BPM")
     parser.add_argument("--bpm-multiplier", type=float, default=1.0, choices=[0.5, 1.0, 2.0], help="Half/double-time BPM override")
     parser.add_argument("--no-auto-bpm", action="store_true", help="Disable automatic 85-170 BPM half/double-time normalization")
@@ -412,6 +423,7 @@ def main() -> None:
         enable_pcenter_snap=not args.no_pcenter,
         enable_human_expression=args.expr_strength > 0.0,
         expression_strength=float(max(0.0, min(1.0, args.expr_strength))),
+        beat_backend=args.beat_backend,
         constant_bpm=args.constant_bpm,
         bpm_multiplier=args.bpm_multiplier,
         auto_normalize_bpm=not args.no_auto_bpm,
